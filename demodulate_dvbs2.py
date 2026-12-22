@@ -490,6 +490,24 @@ def estimate_rolloff(
     }
 
 
+def recommended_srrc_span(rolloff: float) -> int:
+    """Longueur de filtre adaptive pour les roll-offs faibles.
+
+    Les queues SRRC décroissent lentement lorsque le roll-off tend vers zéro.
+    Une troncature à 16 symboles dégrade alors fortement l'EVM.  Les valeurs
+    restent des multiples pratiques pour les convolutions et la GUI.
+    """
+    if not math.isfinite(rolloff) or rolloff < 0.0:
+        raise ValueError("Le roll-off doit être fini et positif ou nul.")
+    if rolloff >= 0.20:
+        return 16
+    if rolloff >= 0.10:
+        return 32
+    if rolloff >= 0.05:
+        return 64
+    return 128
+
+
 def srrc_taps(sps: int, span: int, rolloff: float) -> np.ndarray:
     """Coefficients SRRC normalisés à une énergie unitaire."""
     if not 0.0 <= rolloff <= 1.0:
@@ -707,6 +725,33 @@ def _sof_acquisition_score(
     return float(np.mean(top))
 
 
+def _sof_phase_coherence(
+    symbols: np.ndarray, detection: dict[str, Any],
+) -> Optional[float]:
+    """Cohérence circulaire des phases SOF entre les trames détectées.
+
+    Une hypothèse CFO incorrecte fait tourner cette phase d'une trame à
+    l'autre.  Le critère est inutile avec une seule trame ; on retourne alors
+    ``None`` pour ne pas inventer une mesure.
+    """
+    phases: list[float] = []
+    for item in detection.get("frames", []):
+        if "start" not in item:
+            continue
+        start = int(item["start"])
+        if start < 0 or start + SOF_LEN > symbols.size:
+            continue
+        correlation = np.sum(
+            symbols[start:start + SOF_LEN] * np.conj(SOF_REFERENCE)
+        )
+        if abs(correlation) > EPS:
+            phases.append(float(np.angle(correlation)))
+    if len(phases) < 2:
+        return None
+    values = np.asarray(phases, dtype=np.float64)
+    return float(abs(np.mean(np.exp(1j * values))))
+
+
 def estimate_initial_cfo_candidates(
     symbols: np.ndarray, symbol_numbers: np.ndarray, symbol_rate: float,
 ) -> list[dict[str, float | int]]:
@@ -744,6 +789,41 @@ def estimate_initial_cfo_candidates(
             symbols, symbol_numbers, symbol_rate,
             float(item["cfo"]), float(item["phase"]),
         )
+    candidates.sort(
+        key=lambda item: (float(item["sof_score"]), float(item["prominence"])),
+        reverse=True,
+    )
+
+    # Raffinement itératif des meilleurs alias.  Après une correction grossière,
+    # la raie de symétrie 48 (commune à QPSK, 8PSK, 16APSK et 32APSK) mesure
+    # directement le petit résidu de CFO, au lieu de rester enfermé dans les
+    # alias initiaux.  Cela couvre notamment les CFO jusqu'à ±10 % de Rs sans
+    # ajouter une grille dense et coûteuse.
+    for seed in candidates[:6]:
+        initial_cfo = float(seed["cfo"])
+        initial_phase = float(seed["phase"])
+        work = _derotate_symbols(
+            symbols, symbol_numbers, symbol_rate, initial_cfo, initial_phase,
+        )
+        fine, phase, prominence = estimate_initial_cfo(
+            work, symbol_numbers, symbol_rate, power=48,
+        )
+        if not math.isfinite(fine):
+            continue
+        cfo = initial_cfo + fine
+        key = int(round(cfo * 1000.0))
+        if abs(cfo) > 0.49 * symbol_rate or key in seen:
+            continue
+        seen.add(key)
+        refined_phase = initial_phase + phase
+        item = {
+            "cfo": float(cfo), "phase": float(refined_phase),
+            "prominence": float(prominence), "power": 48,
+        }
+        item["sof_score"] = _sof_acquisition_score(
+            symbols, symbol_numbers, symbol_rate, cfo, refined_phase,
+        )
+        candidates.append(item)
     candidates.sort(
         key=lambda item: (float(item["sof_score"]), float(item["prominence"])),
         reverse=True,
@@ -813,9 +893,10 @@ def acquire_frames(
     candidates = estimate_initial_cfo_candidates(
         initial_symbols, initial_numbers, symbol_rate
     )
-    # L'hypothèse CFO nulle est un repli pour une capture déjà corrigée.  Si
-    # une estimation non nulle est disponible, elle est essayée en premier ;
-    # le repli nul reste disponible si toutes ces estimations échouent.
+    # L'hypothèse CFO nulle est essayée en premier : sur des signaux
+    # synthétiques ou très propres, les pilotes peuvent biaiser l'estimation
+    # cyclostationnaire. Les autres hypothèses restent évaluées et le score
+    # global détermine le meilleur candidat.
     estimated = [
         candidate for candidate in candidates
         if int(candidate["power"]) != 0
@@ -827,17 +908,16 @@ def acquire_frames(
     )
     if estimated:
         candidates = [candidate for candidate in candidates if int(candidate["power"]) != 0]
-    # Les meilleures corrélations SOF sont essayées en premier.  Le nombre
+    # Les meilleures corrélations SOF suivent l'hypothèse nulle.  Le nombre
     # d'essais reste borné pour que la GUI reste réactive sur de longues captures.
-    candidates = candidates[:max_attempts]
     if zero_candidate is not None:
-        candidates = [candidate for candidate in candidates if candidate is not zero_candidate]
-        candidates.append(zero_candidate)
+        candidates = [zero_candidate] + [
+            candidate for candidate in candidates if candidate is not zero_candidate
+        ]
+    candidates = candidates[:max_attempts]
     best: Optional[dict[str, Any]] = None
     attempts: list[dict[str, Any]] = []
     for candidate in candidates:
-        if estimated and int(candidate["power"]) == 0 and best is not None:
-            continue
         cfo = float(candidate["cfo"])
         phase = float(candidate["phase"])
         try:
@@ -866,29 +946,57 @@ def acquire_frames(
             attempts.append({"cfo_hz": cfo, "error": str(error)})
             continue
         chain = detection["frames"]
-        timing_component = float(timing_score) if math.isfinite(timing_score) else 0.0
-        useful_count = sum(
-            item["geometry"].modcod != 0 for item in detection.get("accepted", [])
+        # Le score doit décrire la capture, pas seulement la plus longue
+        # chaîne de même PLS.  Dans un flux avec DUMMY, deux trames utiles de
+        # même MODCOD sont séparées par une trame plus courte : la chaîne
+        # historique de ``detect_frames`` s'arrête alors après quelques trames
+        # et un faux alias peut gagner le score.  Les chaînes non chevauchantes
+        # sélectionnées reprennent aussi les trames individuelles et restent
+        # donc représentatives d'un flux ACM/VCM ou mixte DUMMY/utile.
+        scoring_chains = (
+            select_frame_chains(detection)
+            if detection.get("chain_candidates") else [{"frames": chain}]
         )
+        scoring_frames = [
+            frame
+            for scoring_chain in scoring_chains
+            for frame in scoring_chain["frames"]
+        ] or chain
+        timing_component = float(timing_score) if math.isfinite(timing_score) else 0.0
+        useful_count = sum(item["geometry"].modcod != 0 for item in scoring_frames)
         chain_component = (
-            useful_count * 100.0 + len(chain) * 0.01
-            if useful_count else len(chain) * 100.0
+            useful_count * 100.0 + len(scoring_frames) * 0.01
+            if useful_count else len(scoring_frames) * 100.0
         )
         prominence = float(candidate["prominence"])
         if not math.isfinite(prominence):
             prominence = -100.0
-        score = (
+        # La prominence d'un pic cyclostationnaire ne suffit pas à lever les
+        # alias CFO.  La cohérence des phases SOF entre trames est complémentaire
+        # : une hypothèse incorrecte fait dériver ces phases, même lorsque la
+        # corrélation locale de chaque SOF reste élevée.
+        coherence = _sof_phase_coherence(
+            symbols, {"frames": scoring_frames}
+        )
+        # La cohérence module le score de la chaîne : une chaîne nombreuse mais
+        # dont les phases SOF tournent ne doit pas gagner sur une chaîne plus
+        # courte avec un CFO correct.  Sans deux trames, on ne pénalise pas le
+        # candidat pour l'absence de mesure.
+        coherence_factor = coherence if coherence is not None else 1.0
+        base_score = (
             chain_component
-            + float(np.mean([item["metric"] for item in chain]))
+            + float(np.mean([item["metric"] for item in scoring_frames]))
             + timing_component * 0.001
             + 0.01 * float(candidate["sof_score"])
             + 0.001 * prominence
         )
+        score = base_score * coherence_factor
         attempt = {
             "cfo_hz": cfo, "phase_rad": phase, "power": candidate["power"],
             "timing_offset_s": timing, "timing_score": timing_score,
             "detected_frames": len(chain), "score": score,
             "sof_score": float(candidate["sof_score"]),
+            "sof_phase_coherence": coherence,
             "cfo_prominence_db": float(candidate["prominence"]),
         }
         attempts.append(attempt)
@@ -2392,10 +2500,18 @@ def decode_fec_frames(
         if ldpc_info.size != params["K_ldpc"]:
             raise RuntimeError("Sortie LDPC AFF3CT de taille inattendue.")
 
-        # DVB-S2 : [message haut -> bas | parité haute -> basse].
-        # AFF3CT : [parité bas -> haut | message bas -> haut].
-        # Inverser le mot BCH et ses LLR adapte donc les deux conventions.
-        bch_llr_aff3ct = cw_llr[:params["K_ldpc"]][::-1]
+        # Le BCH doit décoder la sortie du LDPC, pas les LLR du canal
+        # d'origine : sinon les erreurs corrigées par le LDPC restent présentes
+        # dans le mot BCH et font échouer la concaténation dès que le canal est
+        # bruité.  AFF3CT renvoie ici les décisions dures systématiques du
+        # LDPC ; on leur donne le signe corrigé en conservant la magnitude des
+        # LLR canal.  DVB-S2 et AFF3CT ordenent ensuite les bits en sens
+        # opposé, d'où l'inversion finale.
+        ldpc_systematic_llr = (
+            np.abs(cw_llr[:params["K_ldpc"]])
+            * np.where(ldpc_info != 0, -1.0, 1.0)
+        ).astype(np.float32)
+        bch_llr_aff3ct = ldpc_systematic_llr[::-1]
         if bch_decoder is not None:
             bch_llr_full = np.full(params["BCH_full_N"], llr_clip, dtype=np.float32)
             bch_llr_full[:params["N_bch"]] = bch_llr_aff3ct
@@ -2751,6 +2867,35 @@ def _discover_iq(argument: Optional[str]) -> Path:
     return candidates[0]
 
 
+def _descriptor_float(descriptor: dict[str, Any], key: str) -> Optional[float]:
+    """Lit un paramètre optionnel du descripteur sans masquer une erreur."""
+    value = descriptor.get(key)
+    if value is None:
+        return None
+    try:
+        result = float(value)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"Champ {key} du descripteur invalide.") from error
+    if not math.isfinite(result):
+        raise ValueError(f"Champ {key} du descripteur non fini.")
+    return result
+
+
+def _descriptor_int(descriptor: dict[str, Any], key: str) -> Optional[int]:
+    """Lit un entier optionnel du descripteur en refusant les fractions."""
+    value = descriptor.get(key)
+    if value is None:
+        return None
+    try:
+        number = float(value)
+        result = int(number)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ValueError(f"Champ {key} du descripteur invalide.") from error
+    if not math.isfinite(number) or number != result:
+        raise ValueError(f"Champ {key} du descripteur invalide.")
+    return result
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Démodulation DVB-S2 QPSK/8PSK/16APSK/32APSK avec SOF/pilotes et FEC AFF3CT."
@@ -2770,8 +2915,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--gold-code", type=int, default=None,
         help="force le code Gold PL ; par défaut, déduction par les trames DUMMY puis repli à 0",
     )
+    parser.add_argument(
+        "--auto-gold", action="store_true",
+        help="ignore gold_code du descripteur et déduit automatiquement le PL",
+    )
     parser.add_argument("--sps", type=int, default=8, help="échantillons par symbole après rééchantillonnage")
-    parser.add_argument("--span", type=int, default=16, help="demi-longueur du filtre SRRC en symboles")
+    parser.add_argument(
+        "--span", type=int, default=None,
+        help="demi-longueur du filtre SRRC en symboles (défaut : adaptive selon le roll-off)",
+    )
     parser.add_argument("--pfa", type=float, default=1.0e-6, help="probabilité de fausse alarme SOF")
     parser.add_argument("--max-candidates", type=int, default=512, help="nombre maximal de pics SOF examinés")
     parser.add_argument("--max-symbols", type=int, default=None, help="nombre maximal de symboles à démoduler (défaut : tous les symboles du fichier)")
@@ -2820,8 +2972,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         else:
             symbol_rate = coarse_rate
             initial_timing = 0.0
+        descriptor_symbol_rate = (
+            None if args.symbol_rate_hz is not None else
+            _descriptor_float(acquisition.descriptor, "symbol_rate_hz")
+        )
         if args.symbol_rate_hz is not None:
             symbol_rate = float(args.symbol_rate_hz)
+        elif descriptor_symbol_rate is not None:
+            symbol_rate = descriptor_symbol_rate
         if symbol_rate >= fs:
             raise ValueError("Le rythme symbole doit être dans ]0, Fs[.")
         symbol_rate = validate_sampling_ratio(fs, symbol_rate)
@@ -2830,20 +2988,42 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 f"Le nombre de symboles doit être au moins {HEADER_LEN} "
                 "pour contenir un PLHEADER DVB-S2."
             )
+        descriptor_center = (
+            None if args.center_offset_hz is not None else
+            _descriptor_float(acquisition.descriptor, "baseband_center_offset_hz")
+        )
         if args.center_offset_hz is not None:
             center = float(args.center_offset_hz)
+        elif descriptor_center is not None:
+            center = descriptor_center
         rolloff_info = estimate_rolloff(f, psd, bandwidth, symbol_rate, center)
         rolloff = float(rolloff_info["rolloff"])
+        descriptor_rolloff = (
+            None if args.rolloff is not None else
+            _descriptor_float(acquisition.descriptor, "rolloff")
+        )
         if args.rolloff is not None:
             rolloff = float(args.rolloff)
+        elif descriptor_rolloff is not None:
+            rolloff = descriptor_rolloff
 
         _emit_progress(3, "Filtrage adapté SRRC et calage grossier")
         # Correction grossière du centre avant le filtre adapté.
         sample_numbers = np.arange(iq.size, dtype=np.float64)
         iq = iq * np.exp(-1j * 2.0 * math.pi * center * sample_numbers / fs)
-        filtered, fs_up = matched_filter(iq, fs, symbol_rate, rolloff, args.sps, args.span)
-        if args.timing_offset_s is not None:
-            initial_timing = float(args.timing_offset_s)
+        span = args.span or recommended_srrc_span(rolloff)
+        if span <= 0:
+            raise ValueError("La demi-longueur du filtre SRRC doit être positive.")
+        filtered, fs_up = matched_filter(iq, fs, symbol_rate, rolloff, args.sps, span)
+        descriptor_timing = (
+            None if args.timing_offset_s is not None else
+            _descriptor_float(acquisition.descriptor, "timing_offset_s")
+        )
+        timing_forced = args.timing_offset_s is not None or descriptor_timing is not None
+        if timing_forced:
+            initial_timing = float(
+                args.timing_offset_s if args.timing_offset_s is not None else descriptor_timing
+            )
             timing_metric = math.nan
         else:
             # Le critère radial est très bon pour les porteuses à enveloppe
@@ -2860,7 +3040,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 refine=False, max_symbols=args.max_symbols,
             )
         except RuntimeError:
-            if args.timing_offset_s is not None:
+            if timing_forced:
                 raise
             # Pour les APSK à anneaux, le module peut être peu discriminant.
             # En second passage, la SOF fournit un critère de calage indépendant.
@@ -2881,6 +3061,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         _emit_progress(5, "Synchronisation Gold/pilotes et démappage")
         gold_code = args.gold_code
         gold_code_source = "cli" if gold_code is not None else "default"
+        if args.auto_gold and args.gold_code is None:
+            gold_code = None
+            gold_code_source = "default"
+        elif gold_code is None:
+            descriptor_gold = _descriptor_int(acquisition.descriptor, "gold_code")
+            if descriptor_gold is not None:
+                if not 0 <= descriptor_gold < GOLD_PERIOD:
+                    raise ValueError(
+                        f"gold_code du descripteur doit être dans [0, {GOLD_PERIOD - 1}]."
+                    )
+                gold_code = descriptor_gold
+                gold_code_source = "descriptor"
         gold_verification: Optional[dict[str, Any]] = None
         if gold_code is None:
             estimated_gold = estimate_gold_from_dummy_frames(symbols, detection)
@@ -2889,7 +3081,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 gold_code_source = "dummy_retropropagation"
             else:
                 gold_code = 0
-        if gold_code_source == "cli":
+        if gold_code_source in ("cli", "descriptor"):
             gold_verification = verify_gold_on_dummy_frames(
                 symbols, detection, gold_code,
             )
@@ -2965,7 +3157,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             },
             "processing": {
                 "sps": args.sps,
-                "span": args.span,
+                "span": span,
                 "pfa": args.pfa,
                 "max_candidates": args.max_candidates,
                 "llr_scale": args.llr_scale,

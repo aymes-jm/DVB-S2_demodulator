@@ -9,6 +9,7 @@ et octets sont exactement ceux produits par ``demodulate_dvbs2.py``.
 from __future__ import annotations
 
 import argparse
+import bisect
 import json
 import math
 import os
@@ -24,7 +25,12 @@ from typing import Any, Optional
 
 import numpy as np
 
-from dvbs2_specs import get_constellation
+from dvbs2_specs import get_constellation, get_modcod, legal_frame_keys
+from synthetic_signal import (
+    SyntheticConfig,
+    generate_synthetic_signal,
+    validate_synthetic_config,
+)
 from demodulate_dvbs2 import (
     GOLD_PERIOD,
     HEADER_LEN,
@@ -59,6 +65,24 @@ def _pls_word_hex(modcod: int, short: bool, pilots: bool) -> str:
     return f"0x{value:016X}"
 
 
+def _sample_frame_symbols(
+    symbols: np.ndarray, frame: dict[str, Any], max_count: int,
+) -> np.ndarray:
+    """Échantillonne une trame sans perdre ses limites ni ses offsets."""
+    if max_count <= 0 or "symbol_offset" not in frame or "symbol_count" not in frame:
+        return np.asarray([], dtype=symbols.dtype)
+    start = int(frame.get("symbol_offset", 0) or 0)
+    count = int(frame.get("symbol_count", 0) or 0)
+    available = max(0, min(count, symbols.size - start))
+    take = min(available, int(max_count))
+    if take <= 0:
+        return np.asarray([], dtype=symbols.dtype)
+    if take == count and start + count <= symbols.size:
+        return symbols[start:start + count]
+    indices = np.linspace(0, available - 1, take, dtype=np.int64)
+    return symbols[start + indices]
+
+
 class DemodulatorGUI:
     """Fenêtre principale et contrôle du processus de démodulation."""
 
@@ -70,6 +94,8 @@ class DemodulatorGUI:
         self.events: queue.Queue[tuple[str, Any]] = queue.Queue()
         self.process: Optional[subprocess.Popen[str]] = None
         self.worker: Optional[threading.Thread] = None
+        self.synthetic_worker: Optional[threading.Thread] = None
+        self.synthetic_running = False
         self.running = False
         self._cancel_requested = False
         self._started_at: Optional[float] = None
@@ -82,12 +108,14 @@ class DemodulatorGUI:
         self.sample_rate = tk.StringVar(value="")
         self.rolloff = tk.StringVar(value="")
         self.center_offset = tk.StringVar(value="")
+        self.cfo_estimate = tk.StringVar(value="")
+        self.residual_cfo = tk.StringVar(value="")
         self.timing_offset = tk.StringVar(value="")
         self.no_fec = tk.BooleanVar(value=False)
         self.bch_backend = tk.StringVar(value="auto")
         self.ldpc_iterations = tk.IntVar(value=50)
         self.sps = tk.IntVar(value=8)
-        self.span = tk.IntVar(value=16)
+        self.span = tk.IntVar(value=0)  # 0 = longueur adaptative selon le roll-off
         self.pfa = tk.StringVar(value="1e-6")
         self.max_candidates = tk.IntVar(value=512)
         self.llr_scale = tk.StringVar(value="8")
@@ -101,6 +129,33 @@ class DemodulatorGUI:
         self.file_symbol_count: Optional[int] = None
         self._limit_iq_path: Optional[str] = None
         self._limit_descriptor_path: Optional[str] = None
+
+        # Onglet de génération synthétique.  Les champs numériques sont des
+        # StringVar afin de pouvoir afficher une erreur de saisie dans la GUI
+        # plutôt qu'une exception Tk au moment de la validation.
+        self.synthetic_iq_path = tk.StringVar(
+            value=str(Path.cwd() / "synthetic_signal.iq")
+        )
+        self.synthetic_descriptor_hint = tk.StringVar(value="")
+        self.synthetic_fs = tk.StringVar(value="4000000")
+        self.synthetic_rs = tk.StringVar(value="1000000")
+        self.synthetic_rolloff = tk.StringVar(value="0.35")
+        self.synthetic_duration = tk.StringVar(value="0.2")
+        self.synthetic_pl = tk.StringVar(value="0")
+        self.synthetic_modcod = tk.StringVar(value="14")
+        self._synthetic_modcod_values: dict[str, int] = {}
+        self.synthetic_short = tk.BooleanVar(value=False)
+        self.synthetic_pilots = tk.BooleanVar(value=False)
+        self.synthetic_dummy_probability = tk.StringVar(value="0.1")
+        self.synthetic_content_mode = tk.StringVar(value="random")
+        self.synthetic_text = tk.StringVar(value="DVB-S2")
+        self.synthetic_encode_fec = tk.BooleanVar(value=True)
+        self.synthetic_seed = tk.StringVar(value="0")
+        self.synthetic_esn0 = tk.StringVar(value="15")
+        self.synthetic_status = tk.StringVar(
+            value="Configurez le signal puis lancez sa génération."
+        )
+
         self.status = tk.StringVar(value="Sélectionnez un fichier I/Q et son descripteur JSON.")
         self.progress_text = tk.StringVar(value="En attente du traitement.")
         self.log_text = tk.StringVar(value="")
@@ -139,10 +194,14 @@ class DemodulatorGUI:
         notebook.pack(fill=tk.BOTH, expand=True, pady=(8, 4))
         self.notebook = notebook
         view_tab = ttk.Frame(notebook, padding=4)
+        self.view_tab = view_tab
+        synthetic_tab = self._build_synthetic_tab(notebook)
+        self.synthetic_tab = synthetic_tab
         parameters_tab = self._build_parameters_tab(notebook)
         self.parameters_tab = parameters_tab
         info_tab = ttk.Frame(notebook, padding=4)
         notebook.add(view_tab, text="Vue démodulateur")
+        notebook.add(synthetic_tab, text="Signal synthétique")
         notebook.add(parameters_tab, text="Paramètres")
         notebook.add(info_tab, text="Informations / journal")
 
@@ -183,6 +242,317 @@ class DemodulatorGUI:
         self.log = tk.Text(log_frame, height=12, width=70, wrap=tk.W, state=tk.DISABLED)
         self.log.pack(fill=tk.BOTH, expand=True)
 
+    def _build_synthetic_tab(self, notebook: ttk.Notebook) -> ttk.Frame:
+        """Construit l'onglet de génération d'une capture DVB-S2 synthétique."""
+        tab = ttk.Frame(notebook, padding=8)
+        tab.columnconfigure(0, weight=1)
+
+        files = ttk.LabelFrame(tab, text="Fichiers générés", padding=6)
+        files.pack(fill=tk.X)
+        files.columnconfigure(1, weight=1)
+        ttk.Label(files, text="Fichier I/Q de sortie").grid(
+            row=0, column=0, sticky="w", padx=(0, 6), pady=2,
+        )
+        ttk.Entry(files, textvariable=self.synthetic_iq_path).grid(
+            row=0, column=1, sticky="ew", pady=2,
+        )
+        ttk.Button(
+            files, text="Parcourir…", command=self._choose_synthetic_iq,
+        ).grid(row=0, column=2, sticky="e", padx=(6, 0), pady=2)
+        ttk.Label(
+            files, textvariable=self.synthetic_descriptor_hint,
+            wraplength=1400,
+        ).grid(row=1, column=0, columnspan=3, sticky="w", pady=2)
+
+        radio = ttk.LabelFrame(tab, text="Paramètres du signal", padding=6)
+        radio.pack(fill=tk.X, pady=(8, 0))
+        fields = (
+            ("Fs (Éch/s)", self.synthetic_fs, 0, 0),
+            ("Rs (sym/s)", self.synthetic_rs, 0, 2),
+            ("Roll-off", self.synthetic_rolloff, 1, 0),
+            ("Durée (s)", self.synthetic_duration, 1, 2),
+            ("PL / Gold", self.synthetic_pl, 2, 0),
+            ("Probabilité DUMMY", self.synthetic_dummy_probability, 3, 0),
+            ("Graine aléatoire", self.synthetic_seed, 3, 2),
+            ("Es/N0 (dB)", self.synthetic_esn0, 4, 0),
+        )
+        for label, variable, row, column in fields:
+            ttk.Label(radio, text=label).grid(
+                row=row, column=column, sticky="w", padx=(0, 6), pady=2,
+            )
+            ttk.Entry(radio, textvariable=variable, width=18).grid(
+                row=row, column=column + 1, sticky="ew", padx=(0, 18), pady=2,
+            )
+        ttk.Label(radio, text="MODCOD / PLS").grid(
+            row=2, column=2, sticky="w", padx=(0, 6), pady=2,
+        )
+        self.synthetic_modcod_menu = ttk.Combobox(
+            radio, textvariable=self.synthetic_modcod, state="readonly", width=58,
+        )
+        self.synthetic_modcod_menu.grid(
+            row=2, column=3, sticky="ew", padx=(0, 18), pady=2,
+        )
+        radio.columnconfigure(1, weight=1)
+        radio.columnconfigure(3, weight=1)
+        ttk.Checkbutton(
+            radio, text="FEC court (sinon normal)", variable=self.synthetic_short,
+            command=self._update_synthetic_modcod_menu,
+        ).grid(row=5, column=0, columnspan=2, sticky="w", pady=2)
+        ttk.Checkbutton(
+            radio, text="Pilotes", variable=self.synthetic_pilots,
+            command=self._update_synthetic_modcod_menu,
+        ).grid(row=5, column=2, columnspan=2, sticky="w", pady=2)
+        ttk.Checkbutton(
+            radio, text="Encoder BCH/LDPC avec AFF3CT (sinon bits directs)",
+            variable=self.synthetic_encode_fec,
+        ).grid(row=6, column=0, columnspan=4, sticky="w", pady=2)
+
+        content = ttk.LabelFrame(tab, text="Contenu des trames utiles", padding=6)
+        content.pack(fill=tk.X, pady=(8, 0))
+        ttk.Radiobutton(
+            content, text="Aléatoire", value="random",
+            variable=self.synthetic_content_mode,
+            command=self._update_synthetic_content_state,
+        ).grid(row=0, column=0, sticky="w", padx=(0, 18), pady=2)
+        ttk.Radiobutton(
+            content, text="Compteur sur 1 octet", value="counter",
+            variable=self.synthetic_content_mode,
+            command=self._update_synthetic_content_state,
+        ).grid(row=0, column=1, sticky="w", padx=(0, 18), pady=2)
+        ttk.Radiobutton(
+            content, text="Chaîne répétée", value="text",
+            variable=self.synthetic_content_mode,
+            command=self._update_synthetic_content_state,
+        ).grid(row=0, column=2, sticky="w", pady=2)
+        ttk.Label(content, text="Caractères (UTF-8)").grid(
+            row=1, column=0, sticky="w", padx=(0, 6), pady=2,
+        )
+        self.synthetic_text_entry = ttk.Entry(
+            content, textvariable=self.synthetic_text, width=60,
+        )
+        self.synthetic_text_entry.grid(
+            row=1, column=1, columnspan=2, sticky="ew", pady=2,
+        )
+        content.columnconfigure(1, weight=1)
+        content.columnconfigure(2, weight=1)
+
+        actions = ttk.Frame(tab)
+        actions.pack(fill=tk.X, pady=(10, 4))
+        self.synthetic_generate_button = ttk.Button(
+            actions, text="Générer le signal", command=self.start_synthetic_generation,
+        )
+        self.synthetic_generate_button.pack(side="left", padx=(0, 8))
+        self.synthetic_progress = ttk.Progressbar(
+            actions, mode="indeterminate", length=240,
+        )
+        self.synthetic_progress.pack(side="left", padx=4)
+        ttk.Label(
+            tab, textvariable=self.synthetic_status, wraplength=1450,
+        ).pack(anchor="w", pady=(2, 0))
+
+        self.synthetic_iq_path.trace_add(
+            "write", lambda *_: self._update_synthetic_descriptor_hint()
+        )
+        self._update_synthetic_descriptor_hint()
+        self._update_synthetic_content_state()
+        self._update_synthetic_modcod_menu()
+        return tab
+
+    def _update_synthetic_descriptor_hint(self) -> None:
+        raw = self.synthetic_iq_path.get().strip()
+        if not raw:
+            self.synthetic_descriptor_hint.set("Le descripteur sera écrit à côté du I/Q.")
+            return
+        path = Path(raw).expanduser()
+        self.synthetic_descriptor_hint.set(
+            f"Descripteur associé : {path}.json — le champ I/Q sera rechargé automatiquement."
+        )
+
+    @staticmethod
+    def _synthetic_pls_label(modcod: int, short: bool, pilots: bool) -> str:
+        spec = get_modcod(modcod)
+        return (
+            f"{modcod}D — {spec.name} — {spec.bits_per_symbol} bits/sym — "
+            f"FEC {'courte' if short else 'normale'} — "
+            f"{'avec pilotes' if pilots else 'sans pilotes'} — "
+            f"PLS {_pls_word_hex(modcod, short, pilots)}"
+        )
+
+    def _synthetic_modcod_number(self) -> int:
+        raw = self.synthetic_modcod.get().strip()
+        if raw in self._synthetic_modcod_values:
+            return self._synthetic_modcod_values[raw]
+        try:
+            return int(raw)
+        except ValueError:
+            # Compatibilité avec une valeur numérique saisie par programme.
+            return int(raw.split("D", 1)[0].strip())
+
+    def _update_synthetic_modcod_menu(self) -> None:
+        short = bool(self.synthetic_short.get())
+        pilots = bool(self.synthetic_pilots.get())
+        selected = self._synthetic_modcod_number()
+        valid = sorted({
+            key[0] for key in legal_frame_keys()
+            if key[0] > 0 and key[1] == int(short) and key[2] == int(pilots)
+        })
+        if selected not in valid:
+            selected = valid[0]
+        labels: list[str] = []
+        values: dict[str, int] = {}
+        for modcod in valid:
+            label = self._synthetic_pls_label(modcod, short, pilots)
+            labels.append(label)
+            values[label] = modcod
+        self._synthetic_modcod_values = values
+        self.synthetic_modcod_menu.configure(values=labels)
+        self.synthetic_modcod.set(
+            next(label for label in labels if values[label] == selected)
+        )
+
+    def _update_synthetic_content_state(self) -> None:
+        state = tk.NORMAL if self.synthetic_content_mode.get() == "text" else tk.DISABLED
+        self.synthetic_text_entry.configure(state=state)
+
+    def _choose_synthetic_iq(self) -> None:
+        name = filedialog.asksaveasfilename(
+            title="Fichier I/Q synthétique",
+            defaultextension=".iq",
+            filetypes=(("I/Q", "*.iq"), ("Tous", "*")),
+            initialfile=Path(self.synthetic_iq_path.get()).name or "synthetic_signal.iq",
+        )
+        if name:
+            self.synthetic_iq_path.set(name)
+
+    @staticmethod
+    def _synthetic_float(variable: tk.StringVar, label: str) -> float:
+        raw = variable.get().strip()
+        try:
+            value = float(raw)
+        except ValueError as error:
+            raise ValueError(f"{label} doit être un nombre.") from error
+        if not math.isfinite(value):
+            raise ValueError(f"{label} doit être fini.")
+        return value
+
+    @staticmethod
+    def _synthetic_int(variable: tk.StringVar, label: str) -> int:
+        raw = variable.get().strip()
+        try:
+            return int(raw)
+        except ValueError as error:
+            raise ValueError(f"{label} doit être un entier.") from error
+
+    def _synthetic_config_from_widgets(self) -> tuple[SyntheticConfig, Path]:
+        raw_output = self.synthetic_iq_path.get().strip()
+        if not raw_output:
+            raise ValueError("Choisissez un fichier I/Q de sortie.")
+        output = Path(raw_output).expanduser()
+        if output.exists() and output.is_dir():
+            raise ValueError("Le chemin de sortie I/Q désigne un répertoire.")
+        seed = self._synthetic_int(self.synthetic_seed, "La graine aléatoire")
+        if seed < 0:
+            raise ValueError("La graine aléatoire doit être positive ou nulle.")
+        config = SyntheticConfig(
+            fs=self._synthetic_float(self.synthetic_fs, "Fs"),
+            rs=self._synthetic_float(self.synthetic_rs, "Rs"),
+            rolloff=self._synthetic_float(self.synthetic_rolloff, "Le roll-off"),
+            duration=self._synthetic_float(self.synthetic_duration, "La durée"),
+            pl=self._synthetic_int(self.synthetic_pl, "PL / Gold"),
+            modcod=self._synthetic_modcod_number(),
+            short=bool(self.synthetic_short.get()),
+            pilots=bool(self.synthetic_pilots.get()),
+            dummy_probability=self._synthetic_float(
+                self.synthetic_dummy_probability, "La probabilité DUMMY",
+            ),
+            content_mode=self.synthetic_content_mode.get(),
+            text=self.synthetic_text.get(),
+            encode_fec=bool(self.synthetic_encode_fec.get()),
+            seed=seed,
+            esn0_db=self._synthetic_float(self.synthetic_esn0, "Es/N0"),
+        )
+        validate_synthetic_config(config)
+        return config, output
+
+    def start_synthetic_generation(self) -> None:
+        if self.synthetic_running:
+            return
+        if self.running:
+            messagebox.showinfo(
+                "Génération synthétique",
+                "Attendez la fin de la démodulation en cours.",
+            )
+            return
+        try:
+            config, output = self._synthetic_config_from_widgets()
+        except (ValueError, tk.TclError) as error:
+            messagebox.showerror("Paramètres synthétiques", str(error))
+            return
+        self.synthetic_running = True
+        self.synthetic_generate_button.configure(state=tk.DISABLED)
+        self.synthetic_progress.start(12)
+        self.synthetic_status.set(f"Génération de {output}…")
+        self._append_log(f"Génération synthétique : {config} -> {output}")
+        self.synthetic_worker = threading.Thread(
+            target=self._synthetic_worker, args=(config, output), daemon=True,
+        )
+        self.synthetic_worker.start()
+
+    def _synthetic_worker(self, config: SyntheticConfig, output: Path) -> None:
+        try:
+            result = generate_synthetic_signal(config, output)
+        except Exception as error:  # le thread ne doit pas rester bloqué
+            self.events.put(("synthetic_error", {"error": str(error)}))
+        else:
+            self.events.put(("synthetic_done", result))
+
+    def _finish_synthetic_success(self, result: dict[str, Any]) -> None:
+        self.synthetic_running = False
+        self.synthetic_progress.stop()
+        self.synthetic_generate_button.configure(state=tk.NORMAL)
+        self.iq_path.set(result["iq_path"])
+        self.descriptor_path.set(result["descriptor_path"])
+        self._limit_iq_path = None
+        self._limit_descriptor_path = None
+        self._clear_radio_parameters()
+        self.gold_code.set("")
+        self._refresh_symbol_limit()
+        for variable, key in (
+            (self.sample_rate, "fs"),
+            (self.symbol_rate, "rs"),
+            (self.rolloff, "rolloff"),
+        ):
+            variable.set(str(result[key]))
+        self.center_offset.set("0" if result["cfo_hz"] == 0 else "")
+        self.cfo_estimate.set(str(result["cfo_hz"]))
+        self.residual_cfo.set("")
+        # Le calage tiré est une information de génération, pas une correction
+        # forcée : le démodulateur doit le retrouver par acquisition.
+        self.timing_offset.set("")
+        self.gold_code.set(str(result["pl"]))
+        self.synthetic_esn0.set(str(result["esn0_db"]))
+        self.no_fec.set(not bool(result["encode_fec"]))
+        message = (
+            f"Signal généré : {result['n_samples']} samples, "
+            f"{result['frames_generated']} trames, "
+            f"{result['complete_useful_frames']} trames utiles complètes ; "
+            f"calage {result['timing_offset_s']:.6g} s, "
+            f"CFO {result['cfo_hz']:.6g} Hz, Es/N0 {result['esn0_db']:.6g} dB."
+        )
+        self.synthetic_status.set(message)
+        self.status.set("Capture synthétique chargée dans le démodulateur.")
+        self._append_log(message + "\n" + json.dumps(result, ensure_ascii=False))
+        self.notebook.select(self.view_tab)
+
+    def _finish_synthetic_error(self, payload: dict[str, Any]) -> None:
+        error = str(payload.get("error", "Erreur inconnue"))
+        self.synthetic_running = False
+        self.synthetic_progress.stop()
+        self.synthetic_generate_button.configure(state=tk.NORMAL)
+        self.synthetic_status.set("Échec de la génération — voir le journal.")
+        self._append_log("Erreur de génération synthétique : " + error)
+        messagebox.showerror("Génération synthétique", error)
+
     def _build_parameters_tab(self, notebook: ttk.Notebook) -> ttk.Frame:
         """Construit les paramètres regroupés selon les étapes du traitement."""
         tab = ttk.Frame(notebook, padding=4)
@@ -222,16 +592,18 @@ class DemodulatorGUI:
         self._parameter_row(step2, 0, "Rs (sym/s)", self.symbol_rate)
         self._parameter_row(step2, 1, "Fs (Éch/s)", self.sample_rate)
         self._parameter_row(step2, 2, "Roll-off", self.rolloff)
-        self._parameter_row(step2, 3, "Centre (Hz)", self.center_offset)
+        self._parameter_row(step2, 3, "Centre grossier (Hz)", self.center_offset)
         self._parameter_row(step2, 4, "Calage (s)", self.timing_offset)
 
         step3 = section("Étape 3 — Filtrage adapté SRRC")
         self._parameter_row(step3, 0, "Échantillons/symbole (sps)", self.sps)
-        self._parameter_row(step3, 1, "Demi-longueur du filtre (span)", self.span)
+        self._parameter_row(step3, 1, "Demi-longueur filtre (0 = auto)", self.span)
 
         step4 = section("Étape 4 — Acquisition SOF/PLS/CFO")
         self._parameter_row(step4, 0, "Pfa SOF", self.pfa)
         self._parameter_row(step4, 1, "Candidats max", self.max_candidates)
+        self._parameter_row(step4, 2, "CFO estimé (Hz)", self.cfo_estimate, readonly=True)
+        self._parameter_row(step4, 3, "CFO résiduel (Hz)", self.residual_cfo, readonly=True)
 
         step5 = section("Étape 5 — Gold et synchronisation")
         self._parameter_row(step5, 0, "Code Gold (vide = auto)", self.gold_code)
@@ -265,9 +637,15 @@ class DemodulatorGUI:
         return tab
 
     @staticmethod
-    def _parameter_row(parent: ttk.Frame, row: int, label: str, variable, width: int = 18) -> None:
+    def _parameter_row(
+        parent: ttk.Frame, row: int, label: str, variable, width: int = 18,
+        readonly: bool = False,
+    ) -> None:
         ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", padx=(0, 6), pady=2)
-        ttk.Entry(parent, textvariable=variable, width=width).grid(row=row, column=1, sticky="ew", pady=2)
+        ttk.Entry(
+            parent, textvariable=variable, width=width,
+            state="readonly" if readonly else "normal",
+        ).grid(row=row, column=1, sticky="ew", pady=2)
         parent.columnconfigure(1, weight=1)
 
     @staticmethod
@@ -430,14 +808,18 @@ class DemodulatorGUI:
 
     def _clear_radio_parameters(self) -> None:
         """Efface les paramètres radio avant de changer de capture."""
-        for variable in (self.symbol_rate, self.sample_rate, self.rolloff, self.center_offset, self.timing_offset):
+        for variable in (
+            self.symbol_rate, self.sample_rate, self.rolloff, self.center_offset,
+            self.cfo_estimate, self.residual_cfo, self.timing_offset,
+        ):
             variable.set("")
 
     def _refresh_symbol_limit(self) -> None:
         """Met à jour la valeur par défaut et le maximum pour le fichier courant."""
         iq = self.iq_path.get().strip()
         descriptor = self.descriptor_path.get().strip() or (iq + ".json" if iq else "")
-        if self._limit_iq_path != iq or self._limit_descriptor_path != descriptor:
+        changed_capture = self._limit_iq_path != iq or self._limit_descriptor_path != descriptor
+        if changed_capture:
             self._clear_radio_parameters()
             self.gold_code.set("")
         self._limit_iq_path = iq or None
@@ -449,6 +831,24 @@ class DemodulatorGUI:
             return
         try:
             acquisition = load_acquisition(Path(iq), Path(descriptor))
+            if changed_capture:
+                # Un descripteur auto-suffisant (notamment celui du générateur
+                # synthétique) renseigne les champs vides.  Un recalcul sur le
+                # même fichier ne remplace pas une valeur forcée par l'utilisateur.
+                for variable, keys in (
+                    (self.symbol_rate, ("symbol_rate_hz", "symbol_rate", "rs_hz", "requested_symbol_rate_hz")),
+                    (self.rolloff, ("rolloff",)),
+                    (self.center_offset, ("baseband_center_offset_hz", "center_offset_hz")),
+                    (self.timing_offset, ("timing_offset_s",)),
+                ):
+                    if variable.get().strip():
+                        continue
+                    for key in keys:
+                        if acquisition.descriptor.get(key) is not None:
+                            variable.set(str(acquisition.descriptor[key]))
+                            break
+                if not self.gold_code.get().strip() and acquisition.descriptor.get("gold_code") is not None:
+                    self.gold_code.set(str(acquisition.descriptor["gold_code"]))
             if not self.sample_rate.get().strip():
                 self.sample_rate.set(str(acquisition.fs))
             fs = self._fs_for_file(acquisition)
@@ -529,6 +929,10 @@ class DemodulatorGUI:
             if not 0 <= gold_value < GOLD_PERIOD:
                 raise ValueError(f"Le code Gold doit être dans [0, {GOLD_PERIOD - 1}].")
             command.extend(("--gold-code", str(gold_value)))
+        else:
+            # Un champ Gold vide demande toujours la déduction automatique,
+            # même si le JSON synthétique contient sa valeur de génération.
+            command.append("--auto-gold")
         for option, value in (
             ("--symbol-rate-hz", self.symbol_rate.get()),
             ("--sample-rate-hz", self.sample_rate.get()),
@@ -554,6 +958,12 @@ class DemodulatorGUI:
 
     def start(self) -> None:
         if self.running:
+            return
+        if self.synthetic_running:
+            messagebox.showinfo(
+                "Démodulation",
+                "Attendez la fin de la génération du signal synthétique.",
+            )
             return
         self._autodetect_descriptor()
         try:
@@ -694,6 +1104,10 @@ class DemodulatorGUI:
                 kind, payload = self.events.get_nowait()
                 if kind == "done":
                     self._finish_success(payload)
+                elif kind == "synthetic_done":
+                    self._finish_synthetic_success(payload)
+                elif kind == "synthetic_error":
+                    self._finish_synthetic_error(payload)
                 elif kind == "progress":
                     self._update_progress(payload)
                     # Une étape par cycle Tk : même un backend très rapide
@@ -709,6 +1123,8 @@ class DemodulatorGUI:
             elif self._started_at is not None:
                 elapsed = max(0, int(time.monotonic() - self._started_at))
                 self.status.set(f"Démodulation en cours… {elapsed} s")
+        elif self.synthetic_running:
+            self.synthetic_status.set("Génération du signal synthétique en cours…")
         # Toujours replanifier : le premier passage a souvent lieu avant le
         # clic sur « Démoduler », alors que ``running`` est encore faux.
         self.root.after(100, self._poll_events)
@@ -774,6 +1190,9 @@ class DemodulatorGUI:
             value = acquisition.get(key)
             if value is not None:
                 variable.set(str(value))
+        total_cfo = acquisition.get("total_initial_cfo_hz")
+        if total_cfo is not None:
+            self.cfo_estimate.set(str(total_cfo))
 
         input_info = metadata.get("input") or {}
         sample_rate = input_info.get("sample_rate_hz")
@@ -796,6 +1215,9 @@ class DemodulatorGUI:
         self.text_outputs.set(bool(processing.get("text_outputs", True)))
 
         sync = metadata.get("sync") or {}
+        residual_cfo = sync.get("residual_cfo_hz")
+        if residual_cfo is not None:
+            self.residual_cfo.set(str(residual_cfo))
         gold_code = sync.get("gold_code")
         if gold_code is not None:
             self.gold_code.set(str(int(gold_code)))
@@ -917,16 +1339,11 @@ class DemodulatorGUI:
         self.figure.clear()
         axis = self.figure.add_subplot(111)
         if metadata.get("sync", {}).get("dummy_only"):
-            remaining = 20000
-            if frame_ranges:
-                for frame_index, frame in enumerate(frame_ranges):
-                    if remaining <= 0:
-                        break
-                    start = int(frame.get("symbol_offset", 0) or 0)
-                    count = min(
-                        int(frame.get("symbol_count", 0) or 0), remaining,
-                    )
-                    chunk = symbols[start:start + count]
+            entries = list(frame_ranges or [])
+            if entries:
+                per_frame = max(1, 20000 // len(entries))
+                for frame_index, frame in enumerate(entries):
+                    chunk = _sample_frame_symbols(symbols, frame, per_frame)
                     if not chunk.size:
                         continue
                     axis.scatter(
@@ -935,7 +1352,6 @@ class DemodulatorGUI:
                         alpha=0.50,
                         label="SLOTs DUMMY" if frame_index == 0 else "_nolegend_",
                     )
-                    remaining -= int(chunk.size)
             elif symbols.size:
                 chunk = symbols[:20000]
                 axis.scatter(
@@ -960,17 +1376,13 @@ class DemodulatorGUI:
         plotted_symbols = False
         symbol_legend_labels: set[str] = set()
         if symbol_ranges and symbols.size:
-            remaining = 20000
-            for frame_index, frame in enumerate(symbol_ranges):
-                if remaining <= 0:
-                    break
-                if "symbol_offset" not in frame or "symbol_count" not in frame:
-                    continue
-                start = int(frame.get("symbol_offset", 0) or 0)
-                count = min(
-                    int(frame.get("symbol_count", 0) or 0), remaining,
-                )
-                chunk = symbols[start:start + count]
+            # Répartir le budget entre toutes les trames : avec 20 000 points
+            # au maximum, les premiers frames utiles ne masquent plus les
+            # DUMMY qui apparaissent plus loin dans le flux.
+            entries = list(symbol_ranges)
+            per_frame = max(1, 20000 // len(entries))
+            for frame_index, frame in enumerate(entries):
+                chunk = _sample_frame_symbols(symbols, frame, per_frame)
                 if not chunk.size:
                     continue
                 is_dummy = bool(frame.get("dummy", False))
@@ -988,7 +1400,6 @@ class DemodulatorGUI:
                     chunk.real, chunk.imag, s=5, c=color, alpha=0.55,
                     label=label,
                 )
-                remaining -= int(chunk.size)
                 plotted_symbols = True
         if not plotted_symbols:
             count = min(20000, symbols.size)
@@ -1029,12 +1440,12 @@ class DemodulatorGUI:
         self, payload: bytes,
         frame_ranges: Optional[list[dict[str, Any]]] = None,
     ) -> None:
-        """Affiche offset / hexadécimal / ASCII avec un fond par trame.
+        """Affiche tous les octets en offset / hexadécimal / ASCII.
 
         Une trame peut commencer au milieu d'une ligne de 16 octets.  La
         ligne conserve donc son format classique : son fond de base suit la
         première trame, puis les portions hexadécimales et ASCII suivantes
-        reçoivent leurs propres tags.
+        reçoivent leurs propres tags.  Aucun octet n'est sous-échantillonné.
         """
         self.bytes_text.configure(state=tk.NORMAL, background="white")
         self.bytes_text.delete("1.0", tk.END)
@@ -1049,12 +1460,21 @@ class DemodulatorGUI:
             key=lambda frame: int(frame.get("byte_offset", 0) or 0),
         )
 
+        range_starts = [
+            int(frame.get("byte_offset", 0) or 0) for frame in ranges
+        ]
+
         def locate(offset: int) -> tuple[Optional[int], Optional[dict[str, Any]]]:
-            for index, frame in enumerate(ranges):
-                start = int(frame.get("byte_offset", 0) or 0)
-                count = int(frame.get("byte_count", 0) or 0)
-                if start <= offset < start + count:
-                    return index, frame
+            # Recherche dichotomique : le vidage exhaustif peut contenir des
+            # centaines de milliers d'octets et de nombreuses trames.
+            index = bisect.bisect_right(range_starts, offset) - 1
+            if index < 0:
+                return None, None
+            frame = ranges[index]
+            start = range_starts[index]
+            count = int(frame.get("byte_count", 0) or 0)
+            if start <= offset < start + count:
+                return index, frame
             return None, None
 
         def frame_tag(position: int, frame: dict[str, Any]) -> str:
@@ -1069,6 +1489,15 @@ class DemodulatorGUI:
                 ]
             self.bytes_text.tag_configure(tag, background=background, foreground="black")
             return tag
+
+        def format_line(offset: int, chunk: bytes) -> str:
+            hex_bytes = [f"{byte:02X}" for byte in chunk]
+            first = " ".join(hex_bytes[:8]).ljust(23)
+            second = " ".join(hex_bytes[8:]).ljust(23)
+            ascii_text = "".join(
+                chr(byte) if 32 <= byte < 127 else "." for byte in chunk
+            ).ljust(16)
+            return f"{offset:08X}  {first}  {second}  |{ascii_text}|"
 
         def hex_start(byte_index: int) -> int:
             return 10 + 3 * byte_index if byte_index < 8 else 35 + 3 * (byte_index - 8)
@@ -1091,18 +1520,11 @@ class DemodulatorGUI:
             )
             self.bytes_text.tag_raise(tag)
 
-        # 8 192 octets = 512 lignes de 16 octets : reste réactif sur les
-        # gros flux tout en conservant le format des éditeurs hexa/ascii.
+        # Vidage exhaustif : aucune limite de taille ni sous-échantillonnage.
         line_number = 1
-        for offset in range(0, min(len(payload), 8192), 16):
+        for offset in range(0, len(payload), 16):
             chunk = payload[offset:offset + 16]
-            hex_bytes = [f"{byte:02X}" for byte in chunk]
-            first = " ".join(hex_bytes[:8]).ljust(23)
-            second = " ".join(hex_bytes[8:]).ljust(23)
-            ascii_text = "".join(
-                chr(byte) if 32 <= byte < 127 else "." for byte in chunk
-            ).ljust(16)
-            line = f"{offset:08X}  {first}  {second}  |{ascii_text}|"
+            line = format_line(offset, chunk)
             portions: list[list[Any]] = []
             for byte_index in range(len(chunk)):
                 position, frame = locate(offset + byte_index)
@@ -1143,6 +1565,7 @@ class DemodulatorGUI:
         gold_source = {
             "dummy_retropropagation": "déduit des DUMMY",
             "cli": "forcé",
+            "descriptor": "descripteur",
             "default": "défaut 0",
         }.get(sync.get("gold_code_source"), "?")
         lines = [

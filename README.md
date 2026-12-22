@@ -70,6 +70,15 @@ Le descripteur accepte notamment :
 | `n_samples` ou `captured_samples` | nombre de samples complexes à lire |
 | `bandwidth_hz` | largeur utilisée pour les estimations spectrales |
 | `center_frequency_hz` | fréquence RF informative ; le CFO baseband est estimé |
+| `symbol_rate_hz` | Rs en sym/s ; utilisé si `--symbol-rate-hz` est absent |
+| `rolloff` | roll-off SRRC ; utilisé si `--rolloff` est absent |
+| `esn0_db` | Es/N0 du signal synthétique en dB (15 dB par défaut) |
+| `baseband_center_offset_hz` | centre baseband en Hz ; `null` demande l’estimation PSD avant le filtre adapté |
+| `timing_offset_s` | calage initial forcé si numérique ; `null` demande une estimation |
+| `synthetic_timing_offset_s` | calage effectivement tiré par le générateur, pour reproduction uniquement |
+| `cfo_hz` | CFO effectivement tiré, information de reproduction ; il n'est pas forcé au démodulateur |
+| `gold_code` | numéro Gold PL ; `--auto-gold` demande la déduction automatique |
+| `iq_file` ou `signal_file` | nom du fichier I/Q, résolu depuis le dossier du JSON |
 
 Les paramètres radio absents sont estimés. Ils peuvent être forcés avec
 `--symbol-rate-hz`, `--rolloff`, `--center-offset-hz` et
@@ -80,9 +89,10 @@ Options principales :
 
 | Option | Effet |
 |---|---|
-| `--gold-code N` | force le numéro de la séquence Gold PL ; sans cette option, déduction automatique depuis les DUMMY puis repli à 0 |
+| `--gold-code N` | force le numéro de la séquence Gold PL ; sans cette option, utilise `gold_code` du descripteur puis déduction automatique depuis les DUMMY |
+| `--auto-gold` | ignore `gold_code` du descripteur et déduit le PL depuis les DUMMY |
 | `--sample-rate-hz N` (alias `--fs-hz`) | force Fs en échantillons/s au lieu de la valeur du descripteur |
-| `--sps N`, `--span N` | échantillonnage après rééchantillonnage et filtre SRRC |
+| `--sps N`, `--span N` | échantillonnage après rééchantillonnage et filtre SRRC ; `--span 0` ou omission = longueur adaptive |
 | `--pfa X`, `--max-candidates N` | seuil de fausse alarme et nombre de pics SOF examinés |
 | `--no-fec` | s'arrête au démappage |
 | `--no-text-outputs` | ne régénère pas `data_bits.txt`, `data_bitstream.txt` ni `decoded_bitstream.txt` |
@@ -98,7 +108,8 @@ Options principales :
 2. estimation PSD/cyclospectre du centre, du rythme symbole, du roll-off et
    du calage, puis filtre adapté SRRC ;
 3. banque d'hypothèses CFO avec les symétries QPSK (4), 8PSK (8), 16APSK (12)
-   et 32APSK (48), résolution des alias par la SOF/PLS ;
+   et 32APSK (48), raffinement itératif de la symétrie 48, résolution des alias
+   par la SOF/PLS et la cohérence des phases SOF entre trames ;
 4. détection des SOF de 26 symboles π/2-BPSK et décodage souple du PLS (64,7) ;
 5. construction de chaînes par clé `(MODCOD, normal/court, pilotes)` et
    sélection non chevauchante des trames, y compris en cas de changement de
@@ -142,6 +153,13 @@ corps. `--bch-backend aff3ct` reste disponible avec une mémoire suffisante.
 
 ### Filtrage adapté et contrainte d'échantillonnage
 
+La demi-longueur SRRC est adaptative par défaut : **16 symboles** pour un
+roll-off ≥ 0,20, **32** pour 0,10–0,20, **64** pour 0,05–0,10 et **128**
+en dessous. Cette adaptation évite la troncature des queues SRRC à roll-off
+faible. `--span N` force une valeur ; `--span 0` ou l'omission conserve le mode
+adaptatif. Le CLI utilise aussi l'estimation PSD du centre avant le filtre
+lorsque le descripteur a `baseband_center_offset_hz: null`.
+
 Pour les captures longues, le filtre SRRC utilise une convolution
 overlap-add par blocs de 262 144 échantillons, avec repli sur `upfirdn` en cas
 de manque de mémoire. Cette implémentation conserve la convolution pleine et
@@ -182,11 +200,16 @@ fichier. Pendant le calcul, une barre de progression determinate affiche
 le journal ; **Annuler** termine le processus, y compris s’il ignore SIGTERM.
 Après un décodage, les champs Rs, roll-off, centre, calage, Gold, LDPC et BCH
 sont renseignés à partir des métadonnées ; ils sont effacés lors d’un changement
-de capture pour éviter de réutiliser d’anciens paramètres.
+de capture pour éviter de réutiliser d’anciens paramètres. **Centre grossier**,
+**CFO estimé** et **CFO résiduel** sont des champs distincts : les deux derniers
+sont en lecture seule et reprennent `total_initial_cfo_hz` et `residual_cfo_hz`
+dans `metadata.json`.
 
-La vue principale est organisée en trois onglets :
+La vue principale est organisée en quatre onglets :
 
 - **Vue démodulateur** : constellation synchronisée et octets finaux ;
+- **Signal synthétique** : génération d’une capture I/Q + JSON avec les
+  paramètres radio, les DUMMY et le contenu des trames ;
 - **Paramètres** : réglages du traitement regroupés par les huit étapes de la
   chaîne (lecture I/Q, estimation spectrale, filtre SRRC, acquisition
   SOF/CFO, Gold/synchronisation, démappage/LLR, FEC et sorties). Les valeurs
@@ -211,6 +234,63 @@ La légende IQ map est externe au graphique, compacte et limitée à six entrée
   nombre de symboles traités, MODCOD/PLS avec signification normal/court et
   pilots, paramètres FEC, nombres de trames LDPC/BCH et CRC-8. La référence
   **PLS DUMMY** (`MODCOD 0D`, `TYPE 00`, motif `0000000`) est également rappelée.
+
+### Signal synthétique
+
+L’onglet **Signal synthétique** génère un signal I/Q `int16_le` et son
+descripteur `<fichier>.iq.json`. Il permet de régler Fs, Rs, le roll-off, la
+durée, le PL/Gold, le MODCOD, le format normal/court, les pilotes, la
+probabilité DUMMY (0,1 par défaut) et la graine aléatoire. Le contenu des
+trames utiles peut être aléatoire, un compteur sur un octet ou une chaîne
+UTF-8 répétée. La case **Encoder BCH/LDPC avec AFF3CT** produit des BBFRAME
+valides ; décochez-la pour tester uniquement le démappage.
+
+Le champ **Es/N0 (dB)** est configurable et vaut **15 dB par défaut**. Un AWGN
+complexe est ajouté avant le filtrage SRRC : avec une énergie symbole moyenne
+unitaire, la variance totale du bruit est `N0 = 10^(-Es/N0/10)` et chaque
+composante I/Q reçoit `N0/2`. La graine rend également ce bruit reproductible.
+Pour un cas de structure sans bruit, utilisez une valeur très élevée, par
+exemple **100 dB**. Le Es/N0 ne garantit pas le décodage de tous les MODCOD :
+à 15 dB, un 16APSK 3/4 peut rester au-delà de la correction BCH ; le cas
+correspondant a été validé à **20 dB avec 60/60 trames valides**.
+
+Le calage est tiré uniformément dans `[0, 1/Rs[` et le CFO dans
+`[-0,1·Rs, +0,1·Rs]`. La graine rend ces tirages reproductibles. Le calage
+et le CFO ne sont pas copiés comme corrections dans le démodulateur : le JSON
+conserve leurs valeurs effectives dans `synthetic_timing_offset_s` et `cfo_hz`
+pour l'audit, tandis que l'acquisition les estime. Une valeur explicite
+`timing_offset_s` ou `cfo_hz` dans `SyntheticConfig` permet de forcer un cas de
+test ; le calage explicite est alors consigné comme contrainte.
+
+Le choix du MODCOD se fait dans un menu déroulant. Chaque entrée donne la
+signification complète du PLS : numéro MODCOD, modulation et débit, nombre de
+bits par symbole, format FEC normal/court, présence des pilotes et mot PLS.
+Les cases **FEC court** et **Pilotes** actualisent les entrées et excluent les
+combinaisons invalides.
+
+La génération se fait dans un thread pour garder la GUI réactive. À la fin,
+le I/Q et le JSON sont chargés automatiquement dans le démodulateur, avec Fs,
+Rs, roll-off, Gold et la limite de symboles renseignés. Pour un CFO non nul,
+`baseband_center_offset_hz` est `null` afin que le démodulateur estime le centre
+par PSD avant le filtre ; le cas explicitement à CFO zéro conserve une correction
+nulle. Le descripteur contient aussi `gold_code`. Si le champ Gold de la GUI est
+vidé, `--auto-gold` est transmis au CLI pour refaire la déduction depuis les
+DUMMY.
+
+Le générateur est également utilisable sans la GUI :
+
+```bash
+.venv/bin/python - <<'PY'
+from synthetic_signal import SyntheticConfig, generate_synthetic_signal
+
+config = SyntheticConfig(
+    fs=8000, rs=1000, rolloff=0.35, duration=4,
+    pl=0, modcod=24, short=True, pilots=False,
+    dummy_probability=0.1, content_mode="counter", encode_fec=False,
+)
+print(generate_synthetic_signal(config, "/tmp/synthetic.iq"))
+PY
+```
 
 ### Captures d’écran sur cas réels
 
@@ -275,7 +355,7 @@ JSON nécessaires à la visualisation.
 Tests rapides (tables, mappings, PLS, PRBS/CRC, chaînes synthétiques et ACM) :
 
 ```bash
-.venv/bin/python -m unittest discover -s tests -p 'test_dvbs2_*.py' -v
+.venv/bin/python -m unittest discover -s tests -p 'test_*.py' -v
 ```
 
 Test FEC exhaustif optionnel, qui vérifie les 28 MODCOD normaux et les 24
@@ -308,7 +388,12 @@ DVBS2_RUN_SLOW_TESTS=1 .venv/bin/python -m unittest discover \
   (EVM ≈ **6,718 %**).
 - Tests synthétiques FEC : **52 combinaisons MODCOD/longueur** (28 normales et
   24 courtes) validées avec le backend BCH Python ; le backend AFF3CT a aussi
-  été contrôlé sur la chaîne 8PSK de référence.
+  été contrôlé sur la chaîne 8PSK de référence. Le générateur GUI a été validé
+  sur un aller-retour I/Q → démodulation, avec pilotes, DUMMY et **5/5 trames
+  LDPC/BCH et CRC-8 valides**. Les tirages de calage et de CFO sont testés aux
+  bornes ±10 % de Rs, avec estimation aveugle du calage et du CFO. Le modèle
+  AWGN à 15 dB a aussi été validé sur QPSK 1/4 court : **2/2 trames LDPC/BCH
+  et CRC-8 valides**.
 - Tests de symboles : les **104 configurations non-DUMMY** (MODCOD,
   normal/court, avec/sans pilotes) passent SOF/PLS/Gold/démappage ; les tests
   CFO à 37 Hz passent également pour ces configurations.

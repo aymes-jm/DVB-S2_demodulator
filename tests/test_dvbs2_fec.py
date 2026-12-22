@@ -91,6 +91,65 @@ class DVBS2SlowFECTest(unittest.TestCase):
         self.assertEqual(decoded["metadata"]["valid_frames"], 1)
         np.testing.assert_array_equal(decoded["bbframes"][0], message)
 
+    def test_noisy_8psk_bch_uses_ldpc_corrected_decisions(self) -> None:
+        """Le BCH ne doit pas réentrer les erreurs corrigées par le LDPC."""
+        try:
+            import aff3ct as af
+            import streampu as spu
+        except ImportError as error:
+            self.skipTest(f"AFF3CT/StreamPU indisponibles : {error}")
+        modcod = 13  # 8PSK 2/3, trame normale
+        fec = get_fec(modcod, False)
+        rng = np.random.default_rng(1973)
+        message = rng.integers(0, 2, fec.k_bch, dtype=np.uint8)
+        field_n = 65535
+        primitive = [1, 0, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+        gf = af.tools.BCH_polynomial_generator(field_n, fec.bch_t, primitive)
+        bch_dvb = bch_encode_dvb(message, gf)
+        ldpc = af.codec.ldpc(
+            fec.k_ldpc, fec.n_ldpc, enc_type="LDPC_DVBS2",
+            dec_type="BP_HORIZONTAL_LAYERED", dec_implem="NMS", dec_n_ite=50,
+            B=spu.int32, Q=spu.float32,
+        )
+        cw = ldpc.encoder.encode(
+            spu.array(bch_dvb.astype(np.int32), dtype=spu.int32)
+        ).numpy[0].astype(np.uint8)
+        constellation = get_constellation(modcod)
+        tx = interleave_bits(cw, modcod, False).reshape(
+            -1, constellation.bits_per_symbol
+        )
+        lookup = {
+            tuple(int(bit) for bit in row): index
+            for index, row in enumerate(constellation.labels)
+        }
+        indices = np.asarray([
+            lookup[tuple(int(bit) for bit in row)] for row in tx
+        ], dtype=np.int64)
+        clean = constellation.points[indices]
+        noise_rng = np.random.default_rng(999)
+        variance = 10.0 ** (-15.0 / 10.0)
+        noisy = clean + np.sqrt(variance / 2.0) * (
+            noise_rng.standard_normal(clean.size)
+            + 1j * noise_rng.standard_normal(clean.size)
+        )
+        result = {
+            "geometry": demod.frame_geometry((modcod, 0, 0)),
+            "data": noisy,
+            "decisions_index": np.argmin(
+                np.abs(noisy[:, None] - constellation.points[None, :]) ** 2,
+                axis=1,
+            ),
+            "n_frames": 1,
+            "frames": [{"sof_index": 0}],
+        }
+        decoded = demod.decode_fec_frames(
+            result, iterations=50, bch_backend="python"
+        )
+        self.assertEqual(decoded["metadata"]["ldpc_valid_frames"], 1)
+        self.assertEqual(decoded["metadata"]["bch_valid_frames"], 1)
+        self.assertEqual(decoded["metadata"]["valid_frames"], 1)
+        np.testing.assert_array_equal(decoded["bbframes"][0], message)
+
 
 if __name__ == "__main__":
     unittest.main()

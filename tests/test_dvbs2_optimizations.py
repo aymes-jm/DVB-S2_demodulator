@@ -155,6 +155,68 @@ class DVBS2OptimizationsTest(unittest.TestCase):
             )
         self.assertEqual(sampler.call_count, 1)
 
+    def test_acquisition_score_handles_mixed_frame_lengths(self) -> None:
+        """Un faux alias ne doit pas gagner à cause des DUMMY intercalés."""
+        useful = demod.frame_geometry((13, 0, 0))
+        false_alias = demod.frame_geometry((12, 0, 0))
+
+        def item(geometry, start, metric):
+            return {
+                "geometry": geometry, "start": start, "metric": metric,
+                "key": geometry.key,
+            }
+
+        # Les trames utiles sont espacées de 21690 + 3330 symboles à cause
+        # des DUMMY.  La chaîne historique de même PLS ne voit que les trois
+        # premières, alors que la sélection non chevauchante en voit huit.
+        correct_frames = [
+            item(useful, index * 25020, 0.99) for index in range(8)
+        ]
+        correct_detection = {
+            "best": correct_frames[0],
+            "frames": correct_frames[:3],
+            "accepted": correct_frames,
+            "chain_candidates": [
+                {"key": useful.key, "frames": correct_frames[:3]}
+            ],
+        }
+        wrong_frames = [
+            item(false_alias, index * 21690, 0.80) for index in range(7)
+        ]
+        wrong_detection = {
+            "best": wrong_frames[0],
+            "frames": wrong_frames,
+            "accepted": wrong_frames,
+            "chain_candidates": [
+                {"key": false_alias.key, "frames": wrong_frames}
+            ],
+        }
+        candidates = [
+            {
+                "cfo": 100.0, "phase": 0.0, "prominence": 50.0,
+                "power": 8, "sof_score": 5.0,
+            },
+            {
+                "cfo": -4000.0, "phase": 0.0, "prominence": 8.0,
+                "power": 48, "sof_score": 4.9,
+            },
+        ]
+        with (
+            patch.object(
+                demod, "estimate_initial_cfo_candidates", return_value=candidates
+            ),
+            patch.object(
+                demod, "detect_frames",
+                side_effect=[correct_detection, wrong_detection],
+            ),
+            patch.object(demod, "_sof_phase_coherence", return_value=1.0),
+        ):
+            acquired = demod.acquire_frames(
+                np.ones(10000, dtype=np.complex128), 1000.0, 1000.0,
+                0.0, refine=False, max_symbols=100, max_attempts=2,
+            )
+        self.assertEqual(acquired["fine_cfo"], 100.0)
+
     def test_text_outputs_are_block_written_and_optional(self) -> None:
         result = {
             "data": np.asarray([1.0 + 1.0j], dtype=np.complex128),
