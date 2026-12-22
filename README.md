@@ -189,6 +189,20 @@ IQ map est externe au graphique, compacte et limitée à six entrées.
   pilots, paramètres FEC, nombres de trames LDPC/BCH et CRC-8. La référence
   **PLS DUMMY** (`MODCOD 0D`, `TYPE 00`, motif `0000000`) est également rappelée.
 
+### Captures d’écran sur cas réels
+
+**8PSK 3/4 avec pilotes — 44/44 trames FEC valides, EVM 5,543 %**
+
+![GUI DVB-S2 — cas réel 8PSK 3/4](docs/images/gui_8psk_3_4_real.png)
+
+**16APSK 3/4 avec trames DUMMY — 41/41 trames FEC valides, EVM 5,776 %**
+
+![GUI DVB-S2 — cas réel 16APSK 3/4 avec DUMMY](docs/images/gui_16apsk_3_4_mixed_real.png)
+
+**Onglet Informations / journal — 16APSK 4/5, Gold 1973 déduit des DUMMY, 23/23 trames FEC valides**
+
+![GUI DVB-S2 — paramètres et journal du cas réel 16APSK 4/5](docs/images/gui_information_16apsk_4_5_real.png)
+
 Une capture ne contenant que des trames **DUMMY** est traitée comme un résultat
 valide, et non comme une erreur FEC : les trames et leurs PLS sont conservés
 dans `frames.json`, le FEC est ignoré et la GUI affiche les 36 SLOTs de chaque
