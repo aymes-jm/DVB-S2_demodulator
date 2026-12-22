@@ -96,7 +96,13 @@ def _add_awgn(
 def _content_bytes(
     mode: str, size: int, rng: np.random.Generator, counter: int, text: str,
 ) -> tuple[bytes, int]:
-    """Produit ``size`` octets et l'état suivant du compteur sur 8 bits."""
+    """Produit ``size`` octets et l'état suivant du contenu.
+
+    Pour le mode ``text``, ``counter`` est un offset en bits dans le motif
+    UTF-8 répété.  Cela permet de conserver la continuité même lorsque
+    ``_content_bits`` s'arrête en milieu d'un octet.  Les modes ``random`` et
+    ``counter`` conservent leurs conventions historiques.
+    """
     if size < 0:
         raise ValueError("La taille du contenu ne peut pas être négative.")
     if mode == "random":
@@ -109,16 +115,27 @@ def _content_bytes(
         pattern = text.encode("utf-8")
         if not pattern:
             raise ValueError("La chaîne répétée ne peut pas être vide.")
-        repeats = (size + len(pattern) - 1) // len(pattern)
-        return (pattern * repeats)[:size], counter
+        pattern_bits = np.unpackbits(
+            np.frombuffer(pattern, dtype=np.uint8), bitorder="big",
+        )
+        bit_count = size * 8
+        offset = counter % pattern_bits.size
+        indices = (offset + np.arange(bit_count, dtype=np.int64)) % pattern_bits.size
+        bits = pattern_bits[indices]
+        return np.packbits(bits, bitorder="big").tobytes(), counter + bit_count
     raise ValueError(f"Mode de contenu inconnu : {mode!r}")
 
 
 def _content_bits(
     mode: str, size: int, rng: np.random.Generator, counter: int, text: str,
 ) -> tuple[np.ndarray, int]:
+    initial_counter = counter
     data, counter = _content_bytes(mode, (size + 7) // 8, rng, counter, text)
     bits = np.unpackbits(np.frombuffer(data, dtype=np.uint8), bitorder="big")
+    if mode == "text":
+        # _content_bytes a généré un octet de remplissage éventuel ; ne pas
+        # avancer l'offset de ces bits inutilisés entre deux BBFRAME.
+        counter = initial_counter + size
     return bits[:size].astype(np.uint8), counter
 
 

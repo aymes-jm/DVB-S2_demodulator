@@ -52,6 +52,94 @@ class SyntheticSignalTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             synthetic._content_bytes("text", 1, rng, 0, "")
 
+    def test_text_content_is_continuous_across_frames(self) -> None:
+        config = replace(
+            BASE_CONFIG, modcod=13, short=False, content_mode="text",
+            text="abc", encode_fec=True,
+        )
+        fec = demod.get_fec(config.modcod, config.short)
+        rng = np.random.default_rng(42)
+        first, state = synthetic._make_bbframe(fec, config, rng, 0)
+        second, state = synthetic._make_bbframe(fec, config, rng, state)
+        actual = np.concatenate((first[80:], second[80:]))
+        pattern_bits = np.unpackbits(
+            np.frombuffer(config.text.encode("utf-8"), dtype=np.uint8),
+            bitorder="big",
+        )
+        expected = pattern_bits[np.arange(actual.size) % pattern_bits.size]
+        np.testing.assert_array_equal(actual, expected)
+        self.assertEqual(state, actual.size)
+
+        # Des blocs non alignés sur les octets conservent aussi la continuité.
+        chunks = []
+        state = 0
+        for size in (5, 7, 13):
+            chunk, state = synthetic._content_bits(
+                "text", size, rng, state, config.text,
+            )
+            chunks.append(chunk)
+        actual_bits = np.concatenate(chunks)
+        expected_bits = pattern_bits[np.arange(actual_bits.size) % pattern_bits.size]
+        np.testing.assert_array_equal(actual_bits, expected_bits)
+        self.assertEqual(state, actual_bits.size)
+
+    def test_pilots_resolve_residual_cfo_alias(self) -> None:
+        config = replace(
+            BASE_CONFIG, modcod=13, short=False, pilots=True,
+            content_mode="text", encode_fec=False, timing_offset_s=0.0,
+            cfo_hz=0.0, esn0_db=100.0,
+        )
+        frame, _ = synthetic._make_useful_frame(
+            config, np.random.default_rng(1973), 0, None,
+        )
+        numbers = np.arange(frame.size, dtype=np.float64)
+        cfo = 1.0  # Au-delà de l'alias inter-blocs à Rs = 1 kHz.
+        work = frame * np.exp(1j * (2 * np.pi * cfo * numbers / config.rs + 0.3))
+        geometry = demod.frame_geometry((13, 0, 1))
+        item = {"start": 0, "geometry": geometry, "metric": 1.0}
+        detection = {"best": item, "frames": [item]}
+        result = demod.synchronize_and_demap(
+            work, numbers, detection,
+            demod.gold_scrambling(config.pl, geometry.payload_len), config.rs,
+        )
+        self.assertAlmostEqual(result["residual_cfo_hz"], cfo, delta=0.01)
+        self.assertLess(result["evm_percent"], 1.0e-6)
+
+        without_pilots = replace(config, pilots=False)
+        frame, _ = synthetic._make_useful_frame(
+            without_pilots, np.random.default_rng(1973), 0, None,
+        )
+        numbers = np.arange(frame.size, dtype=np.float64)
+        work = frame * np.exp(1j * (2 * np.pi * cfo * numbers / config.rs + 0.3))
+        geometry = demod.frame_geometry((13, 0, 0))
+        item = {"start": 0, "geometry": geometry, "metric": 1.0}
+        detection = {"best": item, "frames": [item]}
+        reference = demod.synchronize_and_demap(
+            work, numbers, detection,
+            demod.gold_scrambling(config.pl, geometry.payload_len), config.rs,
+        )
+        self.assertGreater(reference["evm_percent"], result["evm_percent"] + 1.0)
+
+    def test_pilots_do_not_invent_cfo_at_zero_esn0(self) -> None:
+        config = replace(
+            BASE_CONFIG, fs=4000000, rs=1000000, modcod=4, short=False,
+            pilots=True, content_mode="random", encode_fec=False,
+            timing_offset_s=0.0, cfo_hz=0.0, esn0_db=0.0,
+        )
+        frame, _ = synthetic._make_useful_frame(
+            config, np.random.default_rng(1973), 0, None,
+        )
+        noisy = synthetic._add_awgn(frame, 0.0, np.random.default_rng(999))
+        numbers = np.arange(frame.size, dtype=np.float64)
+        geometry = demod.frame_geometry((4, 0, 1))
+        item = {"start": 0, "geometry": geometry, "metric": 1.0}
+        detection = {"best": item, "frames": [item]}
+        result = demod.synchronize_and_demap(
+            noisy, numbers, detection,
+            demod.gold_scrambling(config.pl, geometry.payload_len), config.rs,
+        )
+        self.assertLess(abs(result["residual_cfo_hz"]), 50.0)
+
     def test_configuration_validation(self) -> None:
         for config in (
             replace(BASE_CONFIG, fs=2000),  # Fs/Rs == 2 est interdit

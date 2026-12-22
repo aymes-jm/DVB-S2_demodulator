@@ -1417,6 +1417,115 @@ def _fit_pilot_frequency(
     return slope * symbol_rate / (2.0 * math.pi)
 
 
+def _pilot_block_frequency_estimate(
+    payload: np.ndarray, geometry: FrameGeometry, symbol_rate: float,
+) -> Optional[float]:
+    """Estime grossièrement le CFO par la pente de phase intra-pilotes.
+
+    Une phase moyenne par bloc ne permet pas de distinguer les CFO séparés
+    par ``Rs / espacement_des_blocs``.  La pente sur les 36 symboles du bloc
+    donne une estimation sans cet alias, assez grossière pour choisir le bon
+    alias de la mesure inter-blocs plus précise.
+    """
+    if not geometry.pilot_starts:
+        return None
+    times = np.arange(PILOT_LEN, dtype=np.float64)
+    slopes: list[float] = []
+    weights: list[float] = []
+    for start in geometry.pilot_starts:
+        block = payload[start:start + PILOT_LEN]
+        if block.size != PILOT_LEN:
+            continue
+        rotated = block * np.conj(PILOT_REFERENCE)
+        phases = np.unwrap(np.angle(rotated))
+        amplitude = np.abs(rotated) ** 2
+        weight_sum = float(np.sum(amplitude))
+        if weight_sum <= EPS:
+            continue
+        mean_time = float(np.sum(amplitude * times) / weight_sum)
+        mean_phase = float(np.sum(amplitude * phases) / weight_sum)
+        denominator = float(np.sum(amplitude * (times - mean_time) ** 2))
+        if denominator <= EPS:
+            continue
+        slope = float(np.sum(
+            amplitude * (times - mean_time) * (phases - mean_phase)
+        ) / denominator)
+        slopes.append(slope)
+        weights.append(denominator)
+    if not slopes:
+        return None
+    values = np.asarray(slopes, dtype=np.float64)
+    quality = np.asarray(weights, dtype=np.float64)
+    median = float(np.median(values))
+    mad = float(np.median(np.abs(values - median)))
+    inliers = np.abs(values - median) <= max(4.0 * mad, 0.002)
+    if not np.any(inliers):
+        inliers = np.ones(values.size, dtype=bool)
+    slope = float(np.sum(values[inliers] * quality[inliers]) / np.sum(quality[inliers]))
+    return slope * symbol_rate / (2.0 * math.pi)
+
+
+def _pilot_cfo_coherence(
+    payload: np.ndarray, geometry: FrameGeometry, cfo: float, symbol_rate: float,
+) -> float:
+    """Mesure la cohérence des pilotes après une correction de CFO candidate."""
+    coherent = 0.0
+    total = 0.0
+    offsets = np.arange(PILOT_LEN, dtype=np.float64)
+    for start in geometry.pilot_starts:
+        block = payload[start:start + PILOT_LEN]
+        if block.size != PILOT_LEN:
+            continue
+        rotated = block * np.conj(PILOT_REFERENCE)
+        positions = start + offsets
+        corrected = rotated * np.exp(-2j * math.pi * cfo * positions / symbol_rate)
+        coherent += float(abs(np.sum(corrected)))
+        total += float(np.sum(np.abs(rotated)))
+    return coherent / max(total, EPS)
+
+
+def _estimate_pilot_cfo(
+    observations: Sequence[tuple[float, float, float]], payload: np.ndarray,
+    geometry: FrameGeometry, symbol_rate: float,
+) -> Optional[float]:
+    """Combine la précision inter-blocs et la résolution intra-blocs."""
+    coarse = _fit_pilot_frequency(observations[1:], symbol_rate)
+    fine = _pilot_block_frequency_estimate(payload, geometry, symbol_rate)
+    if coarse is None:
+        return fine
+    if fine is None:
+        return coarse
+    times = np.asarray([item[0] for item in observations[1:]], dtype=np.float64)
+    if times.size < 2:
+        return fine
+    periods = np.diff(times)
+    periods = periods[periods > EPS]
+    if not periods.size:
+        return fine
+    alias_period = symbol_rate / float(np.median(periods))
+    if not math.isfinite(alias_period) or alias_period <= EPS:
+        return fine
+    alias_index = int(np.rint((fine - coarse) / alias_period))
+    base = coarse + alias_index * alias_period
+    # Le choix par la seule pente intra-bloc est trop bruité à faible Es/N0.
+    # Évaluer quelques alias voisins par cohérence des pilotes permet de
+    # rejeter les corrections parasites tout en conservant les vrais CFO.
+    candidates = [
+        base + offset * alias_period for offset in range(-4, 5)
+        if abs(base + offset * alias_period) <= 0.49 * symbol_rate
+    ]
+    if abs(coarse) <= 0.49 * symbol_rate:
+        candidates.append(coarse)
+    if not candidates:
+        return fine
+    return max(
+        candidates,
+        key=lambda candidate: _pilot_cfo_coherence(
+            payload, geometry, candidate, symbol_rate
+        ),
+    )
+
+
 def synchronize_and_demap(
     symbols: np.ndarray, symbol_numbers: np.ndarray,
     detection: dict[str, Any], scrambling: np.ndarray, symbol_rate: float,
@@ -1436,10 +1545,13 @@ def synchronize_and_demap(
     # indépendante, ce qui évite de confondre phase absolue et fréquence.
     frequency_estimates: list[float] = []
     for item in frames:
-        observations, _ = _phase_observations(
+        observations, payload = _phase_observations(
             symbols, symbol_numbers, item["start"], geometry, scrambling
         )
-        estimate = _fit_pilot_frequency(observations[1:], symbol_rate)
+        estimate = (
+            _estimate_pilot_cfo(observations, payload, geometry, symbol_rate)
+            if geometry.pilots else _fit_pilot_frequency(observations[1:], symbol_rate)
+        )
         if estimate is not None and math.isfinite(estimate):
             frequency_estimates.append(float(estimate))
     if frequency_estimates:
@@ -1677,11 +1789,13 @@ def _global_residual_cfo(
                 continue
             if geometry.key not in scramblings:
                 scramblings[geometry.key] = gold_scrambling(gold_code, geometry.payload_len)
-            observations, _ = _phase_observations(
+            observations, payload = _phase_observations(
                 symbols, symbol_numbers, start, geometry, scramblings[geometry.key]
             )
             if geometry.pilots:
-                estimate = _fit_pilot_frequency(observations[1:], symbol_rate)
+                estimate = _estimate_pilot_cfo(
+                    observations, payload, geometry, symbol_rate
+                )
                 if estimate is not None and math.isfinite(estimate):
                     pilot_estimates.append(float(estimate))
             else:
