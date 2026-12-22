@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Any, Optional, Sequence
 
 import numpy as np
+from scipy import fft as sp_fft
 from scipy import ndimage, signal
 
 from dvbs2_specs import (
@@ -48,6 +49,7 @@ from dvbs2_specs import (
 )
 
 EPS = 1.0e-30
+PROGRESS_TOTAL = 8
 SOF_HEX = 0x18D2E82
 SOF_LEN = 26
 PLS_LEN = 64
@@ -60,6 +62,17 @@ FEC_SHORT = 16200
 GOLD_PERIOD = (1 << 18) - 1
 _GOLD_STATE_MASK = (1 << 18) - 1
 PILOT_REFERENCE = np.full(PILOT_LEN, (1.0 + 1.0j) / math.sqrt(2.0))
+
+
+def _emit_progress(step: int, label: str) -> None:
+    """Émet un événement de progression lisible par la GUI en continu."""
+    print(
+        "PROGRESS " + json.dumps({
+            "step": int(step), "total": PROGRESS_TOTAL, "label": label,
+        }, ensure_ascii=False),
+        flush=True,
+    )
+
 
 # Table 12 d'EN 302 307-1 : la valeur 0 est la trame dummy.
 # La table normative est partagée avec la GUI et les tests synthétiques.
@@ -503,6 +516,27 @@ def srrc_taps(sps: int, span: int, rolloff: float) -> np.ndarray:
     return taps
 
 
+def _overlap_add_convolve(values: np.ndarray, taps: np.ndarray) -> np.ndarray:
+    """Convolution pleine 1D par blocs, avec une mémoire bornée.
+
+    Contrairement à ``oaconvolve``, les FFT sont traitées par blocs de taille
+    fixe : le tableau de sortie complet est le seul grand tampon supplémentaire.
+    """
+    block_size = 1 << 18
+    n_fft = sp_fft.next_fast_len(block_size + taps.size - 1)
+    tap_spectrum = sp_fft.fft(taps, n_fft)
+    result = np.zeros(
+        values.size + taps.size - 1, dtype=np.complex128,
+    )
+    for begin in range(0, values.size, block_size):
+        block = values[begin:begin + block_size]
+        size = block.size + taps.size - 1
+        spectrum = sp_fft.fft(block, n_fft)
+        convolution = sp_fft.ifft(spectrum * tap_spectrum, n_fft)
+        result[begin:begin + size] += convolution[:size]
+    return result
+
+
 def matched_filter(
     iq: np.ndarray, fs: float, symbol_rate: float, rolloff: float,
     sps: int, span: int,
@@ -514,7 +548,16 @@ def matched_filter(
     up = signal.resample(iq, n_up)
     fs_up = fs * n_up / iq.size
     taps = srrc_taps(sps, span, rolloff)
-    filtered = signal.upfirdn(taps, up)
+    if up.size >= 65536:
+        # Pour les captures longues, la convolution overlap-add par blocs
+        # évite le coût direct O(N × M) de upfirdn sans allouer les tampons
+        # FFT de toute la capture. Le repli conserve l'implémentation historique.
+        try:
+            filtered = _overlap_add_convolve(up, taps)
+        except MemoryError:
+            filtered = signal.upfirdn(taps, up)
+    else:
+        filtered = signal.upfirdn(taps, up)
     delay = (taps.size - 1) // 2
     return filtered[delay:delay + up.size], fs_up
 
@@ -641,7 +684,9 @@ def _sof_normalized_correlation(
     work = _derotate_symbols(
         symbols[:count], symbol_numbers[:count], symbol_rate, cfo, phase
     )
-    correlation = signal.correlate(work, SOF_REFERENCE, mode="valid", method="fft")
+    # La SOF ne contient que 26 taps : la corrélation directe est ici
+    # nettement plus rapide qu'une FFT sur les longues fenêtres.
+    correlation = signal.correlate(work, SOF_REFERENCE, mode="valid", method="direct")
     power = float(np.mean(np.abs(work) ** 2) + EPS)
     return np.abs(correlation) / math.sqrt(SOF_LEN * power)
 
@@ -759,6 +804,12 @@ def acquire_frames(
     if rms <= EPS:
         raise RuntimeError("Puissance des symboles nulle après filtrage.")
     initial_symbols = initial_symbols / rms
+    # En l'absence de raffinement, toutes les hypothèses CFO utilisent le même
+    # calage. Réutiliser ces échantillons évite de refaire l'interpolation pour
+    # chaque candidat, sans conserver plusieurs grands tableaux en mémoire.
+    cached_timing = float(initial_timing)
+    cached_symbols = initial_symbols
+    cached_numbers = initial_numbers
     candidates = estimate_initial_cfo_candidates(
         initial_symbols, initial_numbers, symbol_rate
     )
@@ -797,14 +848,18 @@ def acquire_frames(
                 )
             else:
                 timing, timing_score = float(initial_timing), math.nan
-            symbols, numbers = sample_symbols(
-                filtered, fs_up, symbol_rate, timing, n_max=max_symbols
-            )
-            rms = float(np.sqrt(np.mean(np.abs(symbols) ** 2)))
-            if rms <= EPS:
-                continue
+            if float(timing) == cached_timing:
+                symbols, numbers = cached_symbols, cached_numbers
+            else:
+                symbols, numbers = sample_symbols(
+                    filtered, fs_up, symbol_rate, timing, n_max=max_symbols
+                )
+                rms = float(np.sqrt(np.mean(np.abs(symbols) ** 2)))
+                if rms <= EPS:
+                    continue
+                symbols = symbols / rms
             symbols = _derotate_symbols(
-                symbols / rms, numbers, symbol_rate, cfo, phase
+                symbols, numbers, symbol_rate, cfo, phase
             )
             detection = detect_frames(symbols, pfa=pfa, max_candidates=max_candidates)
         except (ValueError, RuntimeError) as error:
@@ -896,7 +951,7 @@ def detect_frames(
     symbols = np.asarray(symbols, dtype=np.complex128)
     if symbols.size < HEADER_LEN:
         raise ValueError("Capture trop courte pour détecter une SOF.")
-    correlation = signal.correlate(symbols, SOF_REFERENCE, mode="valid", method="fft")
+    correlation = signal.correlate(symbols, SOF_REFERENCE, mode="valid", method="direct")
     magnitude = np.abs(correlation)
     power = float(np.mean(np.abs(symbols) ** 2) + EPS)
     threshold = math.sqrt(SOF_LEN * power * math.log(1.0 / pfa))
@@ -2112,8 +2167,13 @@ _BCH_PRIMITIVE_POLYNOMIALS = {
 }
 
 
+@lru_cache(maxsize=None)
 def _bch_polynomial_generator(field_n: int, t: int, short: bool) -> Any:
-    """Construit le générateur BCH avec le polynôme primitif normatif."""
+    """Construit une fois le générateur BCH normatif par configuration.
+
+    Le générateur est utilisé en lecture seule par les décodeurs Python et
+    AFF3CT ; le cache évite de refaire le calcul coûteux pour chaque trame.
+    """
     import aff3ct as af
     primitive = list(_BCH_PRIMITIVE_POLYNOMIALS[bool(short)])
     return af.tools.BCH_polynomial_generator(field_n, t, primitive)
@@ -2405,29 +2465,99 @@ def _decode_mixed_fec_frames(
     result: dict[str, Any], iterations: int, llr_scale: float,
     llr_clip: float, bch_backend: str,
 ) -> dict[str, Any]:
-    """Décode chaque groupe de MODCOD puis concatène les rapports/BBFRAME."""
+    """Décode une fois par géométrie FEC et restaure l'ordre des trames.
+
+    Les DUMMY peuvent isoler deux trames de même MODCOD dans ``data_groups``.
+    On concatène donc les résultats compatibles pour réutiliser leurs codecs
+    LDPC/BCH, puis on replace les rapports et les BBFRAME valides selon leur
+    position d'origine.  ``data_groups`` reste inchangé pour l'affichage.
+    """
+    original_groups = result["data_groups"]
+    if not original_groups:
+        raise ValueError("Aucun groupe de données à décoder.")
+
+    # La clé est exactement celle utilisée par la géométrie PLS.  La liste
+    # des entrées conserve la correspondance avec les groupes d'origine.
+    grouped: dict[tuple[int, int, int], dict[str, Any]] = {}
+    global_index = 0
+    for original_group_index, group in enumerate(original_groups):
+        geometry: FrameGeometry = group["geometry"]
+        key = geometry.key
+        if key not in grouped:
+            grouped[key] = {
+                "geometry": geometry, "groups": [], "entries": [],
+            }
+        info = grouped[key]
+        info["groups"].append((original_group_index, group))
+        group_result = group["result"]
+        for local_frame_index in range(int(group_result["n_frames"])):
+            info["entries"].append(
+                (original_group_index, local_frame_index, global_index)
+            )
+            global_index += 1
+
     decoded_groups: list[dict[str, Any]] = []
-    reports: list[dict[str, Any]] = []
-    bbframes: list[np.ndarray] = []
-    for group_index, group in enumerate(result["data_groups"]):
+    reports_by_index: dict[int, dict[str, Any]] = {}
+    ordered_bbframes: list[tuple[int, np.ndarray]] = []
+    for info in grouped.values():
+        geometry: FrameGeometry = info["geometry"]
+        parts = info["groups"]
+        first_result = parts[0][1]["result"]
+        combined = dict(first_result)
+        combined.pop("data_groups", None)
+        combined["data"] = np.concatenate(
+            [group["result"]["data"] for _, group in parts]
+        )
+        combined["decisions_index"] = np.concatenate(
+            [group["result"]["decisions_index"] for _, group in parts]
+        )
+        combined["frames"] = [
+            frame
+            for _, group in parts
+            for frame in group["result"]["frames"]
+        ]
+        combined["n_frames"] = len(combined["frames"])
+
         decoded = decode_fec_frames(
-            group["result"], iterations=iterations, llr_scale=llr_scale,
+            combined, iterations=iterations, llr_scale=llr_scale,
             llr_clip=llr_clip, bch_backend=bch_backend,
         )
         decoded_groups.append(decoded)
-        for report in decoded["frames"]:
-            report["group_index"] = group_index
-            report["modcod"] = group["geometry"].name
-            reports.append(report)
-        bbframes.extend(decoded["bbframes"])
+        entries = info["entries"]
+        if len(entries) != len(decoded["frames"]):
+            raise RuntimeError("Correspondance des trames FEC inattendue.")
+        valid_index = 0
+        for local_index, report in enumerate(decoded["frames"]):
+            original_group_index, original_frame_index, order = entries[local_index]
+            # Conserver la convention historique (group_index, frame_index)
+            # tout en restaurant l'ordre global des rapports.
+            report["group_index"] = original_group_index
+            report["frame_index"] = original_frame_index
+            report["modcod"] = geometry.name
+            reports_by_index[order] = report
+            if report["valid"]:
+                if valid_index >= len(decoded["bbframes"]):
+                    raise RuntimeError("BBFRAME valide manquant après décodage.")
+                ordered_bbframes.append(
+                    (order, decoded["bbframes"][valid_index])
+                )
+                valid_index += 1
+        if valid_index != len(decoded["bbframes"]):
+            raise RuntimeError("BBFRAME invalide ou rapport FEC incohérent.")
+
+    reports = [reports_by_index[index] for index in range(global_index)]
+    bbframes = [frame for _, frame in sorted(ordered_bbframes, key=lambda item: item[0])]
     first = decoded_groups[0]["metadata"]
     metadata = dict(first)
     metadata.update({
-        "modcod": "mixed (plusieurs MODCOD)",
+        "modcod": (
+            first["modcod"] if len(decoded_groups) == 1
+            else "mixed (plusieurs MODCOD)"
+        ),
         "parameters": {"groups": [item["metadata"]["parameters"] for item in decoded_groups]},
         "groups": [item["metadata"] for item in decoded_groups],
         "llr": {"type": "max-log par groupe de MODCOD", "scale": float(llr_scale), "clip": float(llr_clip)},
-        "n_frames": sum(item["metadata"]["n_frames"] for item in decoded_groups),
+        "n_frames": global_index,
         "ldpc_valid_frames": sum(item["metadata"]["ldpc_valid_frames"] for item in decoded_groups),
         "bch_valid_frames": sum(item["metadata"]["bch_valid_frames"] for item in decoded_groups),
         "valid_frames": len(bbframes),
@@ -2457,9 +2587,44 @@ def _json_ready(value: Any) -> Any:
     return value
 
 
+_BYTE_TO_BINARY = tuple(f"{value:08b}" for value in range(256))
+
+
+def _bits_to_text(bits: np.ndarray) -> str:
+    """Convertit des bits en texte sans conversion Python bit par bit."""
+    array = np.asarray(bits, dtype=np.uint8).reshape(-1)
+    if array.size % 8 == 0:
+        packed = np.packbits(array, bitorder="big")
+        return "".join(_BYTE_TO_BINARY[int(value)] for value in packed)
+    return "".join("01"[int(bit)] for bit in array)
+
+
+def _write_symbol_words(handle: Any, constellation: Any, indices: Any) -> None:
+    """Écrit les mots de constellation par blocs, avec un lookup immuable."""
+    words = constellation.words
+    block_size = 8192
+    for begin in range(0, len(indices), block_size):
+        block = indices[begin:begin + block_size]
+        handle.write("\n".join(words[int(index)] for index in block))
+        handle.write("\n")
+
+
+def _write_wrapped_text(handle: Any, text: str, width: int = 120) -> None:
+    """Écrit du texte wrapé par blocs sans changer les sauts de ligne."""
+    block_size = width * 1024
+    for begin in range(0, len(text), block_size):
+        block = text[begin:begin + block_size]
+        handle.write("\n".join(
+            block[offset:offset + width]
+            for offset in range(0, len(block), width)
+        ))
+        handle.write("\n")
+
+
 def write_outputs(
     outdir: Path, result: dict[str, Any], metadata: dict[str, Any],
     make_plot: bool = False, fec_result: Optional[dict[str, Any]] = None,
+    write_text_outputs: bool = True,
 ) -> None:
     outdir.mkdir(parents=True, exist_ok=True)
     data = np.asarray(result["data"], dtype="<c8")
@@ -2468,39 +2633,37 @@ def write_outputs(
     if constellation is None and not dummy_only:
         constellation = get_constellation(result["geometry"].modcod)
     data.tofile(outdir / "data_symbols.iq")
-    with (outdir / "data_bits.txt").open("w", encoding="utf-8") as handle:
-        groups = result.get("data_groups")
-        if dummy_only:
+    if write_text_outputs:
+        with (outdir / "data_bits.txt").open("w", encoding="utf-8") as handle:
+            groups = result.get("data_groups")
+            if dummy_only:
+                handle.write(
+                    "# SLOTs DUMMY affichés en QPSK indicatif, PLHEADER exclu ; "
+                    "ce ne sont pas des données FEC\n"
+                )
+                _write_symbol_words(handle, constellation, result["decisions_index"])
+            elif groups:
+                handle.write("# bits DVB-S2, un groupe par chaîne de MODCOD, MSB d'abord\n")
+                for group in groups:
+                    group_constellation = group["constellation"]
+                    handle.write(f"# {group_constellation.name} / {group['geometry'].name}\n")
+                    _write_symbol_words(
+                        handle, group_constellation, group["decisions_index"]
+                    )
+            else:
+                handle.write(
+                    f"# bits {constellation.name} DVB-S2, une ligne de "
+                    f"{constellation.bits_per_symbol} bits par symbole, MSB d'abord\n"
+                )
+                handle.write("# mapping ETSI EN 302 307-1, figures 9 à 12\n")
+                _write_symbol_words(handle, constellation, result["decisions_index"])
+        with (outdir / "data_bitstream.txt").open("w", encoding="utf-8") as handle:
             handle.write(
-                "# SLOTs DUMMY affichés en QPSK indicatif, PLHEADER exclu ; "
-                "ce ne sont pas des données FEC\n"
+                "# SLOTs DUMMY : bits QPSK indicatifs, pas une charge utile FEC\n"
+                if dummy_only else
+                "# flux concaténé des bits démappés, hors en-têtes et pilotes\n"
             )
-            for index in result["decisions_index"]:
-                handle.write(constellation.words[int(index)] + "\n")
-        elif groups:
-            handle.write("# bits DVB-S2, un groupe par chaîne de MODCOD, MSB d'abord\n")
-            for group in groups:
-                group_constellation = group["constellation"]
-                handle.write(f"# {group_constellation.name} / {group['geometry'].name}\n")
-                for index in group["decisions_index"]:
-                    handle.write(group_constellation.words[int(index)] + "\n")
-        else:
-            handle.write(
-                f"# bits {constellation.name} DVB-S2, une ligne de "
-                f"{constellation.bits_per_symbol} bits par symbole, MSB d'abord\n"
-            )
-            handle.write("# mapping ETSI EN 302 307-1, figures 9 à 12\n")
-            for index in result["decisions_index"]:
-                handle.write(constellation.words[int(index)] + "\n")
-    with (outdir / "data_bitstream.txt").open("w", encoding="utf-8") as handle:
-        handle.write(
-            "# SLOTs DUMMY : bits QPSK indicatifs, pas une charge utile FEC\n"
-            if dummy_only else
-            "# flux concaténé des bits démappés, hors en-têtes et pilotes\n"
-        )
-        bitstream = result["bitstream"]
-        for begin in range(0, len(bitstream), 120):
-            handle.write(bitstream[begin:begin + 120] + "\n")
+            _write_wrapped_text(handle, result["bitstream"])
     with (outdir / "frames.json").open("w", encoding="utf-8") as handle:
         json.dump(_json_ready(result["frames"]), handle, ensure_ascii=False, indent=2)
         handle.write("\n")
@@ -2521,12 +2684,11 @@ def write_outputs(
         with (outdir / "bbframes.bin").open("wb") as handle:
             for bits in fec_result["bbframes"]:
                 handle.write(_pack_bits(bits))
-        with (outdir / "decoded_bitstream.txt").open("w", encoding="utf-8") as handle:
-            handle.write("# BBFRAME FEC valides, encore randomisés, concaténés sans en-tête\n")
-            for bits in fec_result["bbframes"]:
-                text = "".join(str(int(bit)) for bit in bits)
-                for begin in range(0, len(text), 120):
-                    handle.write(text[begin:begin + 120] + "\n")
+        if write_text_outputs:
+            with (outdir / "decoded_bitstream.txt").open("w", encoding="utf-8") as handle:
+                handle.write("# BBFRAME FEC valides, encore randomisés, concaténés sans en-tête\n")
+                for bits in fec_result["bbframes"]:
+                    _write_wrapped_text(handle, _bits_to_text(bits))
         if "bbframes_clear" in fec_result:
             with (outdir / "bbframes_clear.bin").open("wb") as handle:
                 for bits in fec_result["bbframes_clear"]:
@@ -2615,6 +2777,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-symbols", type=int, default=None, help="nombre maximal de symboles à démoduler (défaut : tous les symboles du fichier)")
     parser.add_argument("--no-fec", action="store_true", help="s'arrête au démappage sans importer AFF3CT")
     parser.add_argument(
+        "--no-text-outputs", action="store_true",
+        help="ne régénère pas data_bits.txt, data_bitstream.txt ni decoded_bitstream.txt",
+    )
+    parser.add_argument(
         "--bch-backend", choices=("auto", "aff3ct", "python"), default="auto",
         help="backend BCH ; auto utilise Python pour les grands corps GF (défaut : auto)",
     )
@@ -2629,6 +2795,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
+        _emit_progress(1, "Lecture et normalisation du signal I/Q")
         iq_path = _discover_iq(args.iq)
         descriptor_path = Path(args.descriptor) if args.descriptor else Path(str(iq_path) + ".json")
         acquisition = load_acquisition(iq_path, descriptor_path)
@@ -2641,6 +2808,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         bandwidth = float(acquisition.descriptor.get("bandwidth_hz") or min(fs, 4.0e6))
         bandwidth = min(max(bandwidth, 1.0), fs)
 
+        _emit_progress(2, "Estimation PSD, cyclostationnaire et roll-off")
         f, psd = compute_psd(iq, fs)
         psd_parameters = estimate_psd_parameters(f, psd, bandwidth)
         coarse_rate = float(psd_parameters["symbol_rate_hz"])
@@ -2669,6 +2837,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.rolloff is not None:
             rolloff = float(args.rolloff)
 
+        _emit_progress(3, "Filtrage adapté SRRC et calage grossier")
         # Correction grossière du centre avant le filtre adapté.
         sample_numbers = np.arange(iq.size, dtype=np.float64)
         iq = iq * np.exp(-1j * 2.0 * math.pi * center * sample_numbers / fs)
@@ -2683,6 +2852,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 filtered, fs_up, symbol_rate, initial_timing,
                 max_symbols=args.max_symbols or 1_000_000,
             )
+        _emit_progress(4, "Acquisition SOF/PLS, calage fin et CFO")
         try:
             acquired = acquire_frames(
                 filtered, fs_up, symbol_rate, initial_timing,
@@ -2708,6 +2878,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         fine_cfo = acquired["fine_cfo"]
         initial_phase = acquired["initial_phase"]
         cfo_prominence = acquired["cfo_prominence"]
+        _emit_progress(5, "Synchronisation Gold/pilotes et démappage")
         gold_code = args.gold_code
         gold_code_source = "cli" if gold_code is not None else "default"
         gold_verification: Optional[dict[str, Any]] = None
@@ -2750,8 +2921,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "Vérifiez --gold-code ou la déduction automatique depuis les DUMMY."
             )
 
+        fec_enabled = not args.no_fec and not dummy_only
+        _emit_progress(
+            6,
+            "Décodage FEC LDPC/BCH" if fec_enabled
+            else "Décodage FEC ignoré (--no-fec ou capture DUMMY)",
+        )
         fec_result = None
-        if not args.no_fec and not dummy_only:
+        if fec_enabled:
             fec_result = decode_fec_frames(
                 result,
                 iterations=args.ldpc_iterations,
@@ -2759,6 +2936,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 llr_clip=args.llr_clip,
                 bch_backend=args.bch_backend,
             )
+        _emit_progress(
+            7,
+            "Post-traitement BBHEADER, PRBS et DATA FIELD" if fec_enabled
+            else "Post-traitement BBHEADER ignoré (pas de FEC)",
+        )
+        if fec_result is not None:
             fec_result = postprocess_bbframes(fec_result)
 
         if not dummy_only and result.get("dummy_display") is not None:
@@ -2779,6 +2962,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "n_samples": int(acquisition.iq.size),
                 "max_symbols": args.max_symbols,
                 "center_frequency_hz": acquisition.descriptor.get("center_frequency_hz"),
+            },
+            "processing": {
+                "sps": args.sps,
+                "span": args.span,
+                "pfa": args.pfa,
+                "max_candidates": args.max_candidates,
+                "llr_scale": args.llr_scale,
+                "llr_clip": args.llr_clip,
+                "plot": args.plot,
+                "text_outputs": not args.no_text_outputs,
             },
             "acquisition_estimation": {
                 "psd": psd_parameters,
@@ -2847,6 +3040,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 },
             },
         }
+        if args.no_text_outputs:
+            metadata["demapping"]["outputs"].pop("bits", None)
+            metadata["demapping"]["outputs"].pop("bitstream", None)
         if dummy_only:
             metadata["display"] = {
                 "kind": "dummy",
@@ -2890,10 +3086,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "bbheaders": "bbheaders.json (MATYPE, UPL, DFL, SYNC, CRC-8)",
                 "bitstream": "decoded_bitstream.txt (BBFRAME encore randomisés)",
             }
+            if args.no_text_outputs:
+                fec_result["metadata"]["outputs"].pop("bitstream", None)
             fec_result["metadata"]["postprocess"] = fec_result["postprocess"]
             metadata["fec"] = fec_result["metadata"]
+        _emit_progress(8, "Écriture des sorties et génération des affichages")
         write_outputs(
-            Path(args.outdir), result, metadata, make_plot=args.plot, fec_result=fec_result
+            Path(args.outdir), result, metadata, make_plot=args.plot,
+            fec_result=fec_result, write_text_outputs=not args.no_text_outputs,
         )
         print(f"MODCOD détecté : {geometry.name}, pilotes={'oui' if geometry.pilots else 'non'}")
         if dummy_only:

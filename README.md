@@ -85,6 +85,7 @@ Options principales :
 | `--sps N`, `--span N` | échantillonnage après rééchantillonnage et filtre SRRC |
 | `--pfa X`, `--max-candidates N` | seuil de fausse alarme et nombre de pics SOF examinés |
 | `--no-fec` | s'arrête au démappage |
+| `--no-text-outputs` | ne régénère pas `data_bits.txt`, `data_bitstream.txt` ni `decoded_bitstream.txt` |
 | `--max-symbols N` | limite le nombre de symboles traités après le filtre adapté (défaut : tout le fichier) |
 | `--ldpc-iterations N` | itérations maximales LDPC (50 par défaut) |
 | `--llr-scale X`, `--llr-clip X` | échelle/limitation des LLR max-log |
@@ -114,6 +115,12 @@ Options principales :
 10. désrandomisation PRBS de chaque BBFRAME, analyse du BBHEADER, contrôle
     CRC-8 et extraction des DATA FIELD.
 
+Pour le FEC, les groupes de trames de même clé `(MODCOD, normal/court,
+pilotes)` sont concaténés afin de réutiliser un seul codec LDPC/BCH par
+configuration ; les rapports et BBFRAME valides sont ensuite replacés dans
+l'ordre d'origine. Les mots de constellation et les générateurs BCH sont
+calculés une seule fois par configuration.
+
 L'entrelaceur spécial **8PSK débit 3/5** est implémenté (ordre de colonnes
 `2,1,0`, figures 7 et 8). Les codes BCH normaux utilisent GF(2^16), les codes
 courts GF(2^14), y compris avec un fort raccourcissement. Les débits 9/10 n'ont
@@ -133,7 +140,15 @@ grands corps GF. Avec `--bch-backend auto`, le script utilise donc un repli
 Python Berlekamp–Massey/Chien construit avec les tables GF normatives pour ces
 corps. `--bch-backend aff3ct` reste disponible avec une mémoire suffisante.
 
-### Contrainte d'échantillonnage
+### Filtrage adapté et contrainte d'échantillonnage
+
+Pour les captures longues, le filtre SRRC utilise une convolution
+overlap-add par blocs de 262 144 échantillons, avec repli sur `upfirdn` en cas
+de manque de mémoire. Cette implémentation conserve la convolution pleine et
+évite les tampons FFT de toute la capture. L'acquisition réutilise les
+échantillons déjà interpolés lorsque le calage est identique entre plusieurs
+hypothèses CFO et utilise une corrélation directe pour la SOF de 26 taps,
+plus rapide que la FFT sur ces fenêtres.
 
 L'estimation initiale de Rs utilise la raie cyclostationnaire de `|IQ|²`.
 Les captures doivent respecter strictement `Fs/Rs > 2` ; le CLI et la GUI
@@ -162,16 +177,24 @@ indique si cette vérification est valide ou invalide. Le champ **Nb symboles à
 prend par défaut le nombre de symboles du fichier I/Q sélectionné
 (`ceil(n_samples × Rs / Fs)`) et refuse de dépasser ce maximum ; le bouton
 **Recalculer** actualise cette estimation après un changement de Rs ou de
-fichier. Pendant le calcul, une barre de progression, le temps écoulé et un
-journal sont affichés ; **Annuler** termine le processus, y compris s’il ignore
-SIGTERM. Après un décodage, les champs Rs, roll-off, centre, calage, Gold, LDPC
-et BCH sont renseignés à partir des métadonnées ; ils sont effacés lors d’un
-changement de capture pour éviter de réutiliser d’anciens paramètres.
+fichier. Pendant le calcul, une barre de progression determinate affiche
+**`Étape x/8 — description`** à chaque étape majeure, avec le temps écoulé et
+le journal ; **Annuler** termine le processus, y compris s’il ignore SIGTERM.
+Après un décodage, les champs Rs, roll-off, centre, calage, Gold, LDPC et BCH
+sont renseignés à partir des métadonnées ; ils sont effacés lors d’un changement
+de capture pour éviter de réutiliser d’anciens paramètres.
 
-La vue principale est organisée en deux onglets : **Vue démodulateur** pour la
-constellation et les octets, et **Informations / journal** pour les paramètres
-et le journal, qui disposent ainsi de toute la hauteur disponible. La légende
-IQ map est externe au graphique, compacte et limitée à six entrées.
+La vue principale est organisée en trois onglets :
+
+- **Vue démodulateur** : constellation synchronisée et octets finaux ;
+- **Paramètres** : réglages du traitement regroupés par les huit étapes de la
+  chaîne (lecture I/Q, estimation spectrale, filtre SRRC, acquisition
+  SOF/CFO, Gold/synchronisation, démappage/LLR, FEC et sorties). Les valeurs
+  sont transmises au CLI et rechargées depuis `metadata.json` après un traitement ;
+- **Informations / journal** : paramètres de démodulation et journal, qui
+  disposent ainsi de toute la hauteur disponible.
+
+La légende IQ map est externe au graphique, compacte et limitée à six entrées.
 
 - **Gauche** : constellation synchronisée, avec les points normatifs et les
   étiquettes de bits ; plusieurs MODCOD sont distingués par couleur en ACM.
@@ -241,7 +264,11 @@ Dans le répertoire `--outdir` :
 
 Seules les trames pour lesquelles LDPC et BCH sont valides sont écrites dans
 les fichiers BBFRAME/payload. Les trames incomplètes en fin de capture sont
-ignorées et restent documentées dans les métadonnées.
+ignorées et restent documentées dans les métadonnées. Les trois dumps texte
+`data_bits.txt`, `data_bitstream.txt` et `decoded_bitstream.txt` sont écrits
+par défaut ; `--no-text-outputs` (ou la case correspondante de l'onglet
+**Paramètres** de la GUI) les désactive sans supprimer les sorties binaires et
+JSON nécessaires à la visualisation.
 
 ## Tests
 

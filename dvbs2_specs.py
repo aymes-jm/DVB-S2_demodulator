@@ -8,7 +8,7 @@ et table 12 (MODCOD).  Les bits sont toujours dans l'ordre MSB d'abord.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 import math
 from typing import Iterable
@@ -57,6 +57,16 @@ class Constellation:
     name: str
     points: np.ndarray
     labels: np.ndarray
+    _words: tuple[str, ...] = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        # Les mots sont immuables et réutilisés à chaque démappage/export.  Les
+        # calculer dans __post_init__ évite de reconstruire le tuple pour
+        # chaque symbole, sans exiger que les tableaux NumPy soient hashables.
+        object.__setattr__(
+            self, "_words",
+            tuple("".join(str(int(b)) for b in row) for row in self.labels),
+        )
 
     @property
     def bits_per_symbol(self) -> int:
@@ -64,7 +74,7 @@ class Constellation:
 
     @property
     def words(self) -> tuple[str, ...]:
-        return tuple("".join(str(int(b)) for b in row) for row in self.labels)
+        return self._words
 
 
 # MODCOD 1 à 28, table 12.  Le dummy (0) est traité séparément.

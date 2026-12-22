@@ -86,6 +86,14 @@ class DemodulatorGUI:
         self.no_fec = tk.BooleanVar(value=False)
         self.bch_backend = tk.StringVar(value="auto")
         self.ldpc_iterations = tk.IntVar(value=50)
+        self.sps = tk.IntVar(value=8)
+        self.span = tk.IntVar(value=16)
+        self.pfa = tk.StringVar(value="1e-6")
+        self.max_candidates = tk.IntVar(value=512)
+        self.llr_scale = tk.StringVar(value="8")
+        self.llr_clip = tk.StringVar(value="20")
+        self.plot = tk.BooleanVar(value=False)
+        self.text_outputs = tk.BooleanVar(value=True)
         self.max_symbols = tk.StringVar(value="")
         self.max_symbols_hint = tk.StringVar(
             value="Le maximum sera calculé à partir du fichier I/Q sélectionné."
@@ -94,6 +102,7 @@ class DemodulatorGUI:
         self._limit_iq_path: Optional[str] = None
         self._limit_descriptor_path: Optional[str] = None
         self.status = tk.StringVar(value="Sélectionnez un fichier I/Q et son descripteur JSON.")
+        self.progress_text = tk.StringVar(value="En attente du traitement.")
         self.log_text = tk.StringVar(value="")
         self._build_widgets()
         self.root.after(100, self._poll_events)
@@ -108,51 +117,33 @@ class DemodulatorGUI:
         outer = ttk.Frame(self.root, padding=8)
         outer.pack(fill=tk.BOTH, expand=True)
 
-        files = ttk.LabelFrame(outer, text="Capture et paramètres", padding=6)
+        files = ttk.LabelFrame(outer, text="Capture", padding=6)
         files.pack(fill=tk.X)
         files.columnconfigure(1, weight=1)
         self._file_row(files, 0, "Signal I/Q", self.iq_path, self._choose_iq)
         self._file_row(files, 1, "Descripteur JSON", self.descriptor_path, self._choose_descriptor)
-        self._file_row(files, 2, "Répertoire de sortie", self.outdir, self._choose_outdir)
-
-        options = ttk.Frame(files)
-        options.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(6, 0))
-        for col, (label, variable) in enumerate((
-            ("Gold", self.gold_code), ("Rs (sym/s)", self.symbol_rate),
-            ("Fs (Éch/s)", self.sample_rate), ("Roll-off", self.rolloff), ("Centre (Hz)", self.center_offset),
-            ("Calage (s)", self.timing_offset), ("LDPC iter.", self.ldpc_iterations),
-        )):
-            ttk.Label(options, text=label).grid(row=0, column=col * 2, sticky="w", padx=(4, 2))
-            ttk.Entry(options, textvariable=variable, width=12).grid(row=0, column=col * 2 + 1, sticky="ew", padx=(0, 6))
-        ttk.Label(options, text="BCH").grid(row=1, column=0, sticky="w", pady=(4, 0))
-        ttk.Combobox(options, textvariable=self.bch_backend, values=("auto", "python", "aff3ct"), state="readonly", width=10).grid(row=1, column=1, sticky="w", pady=(4, 0))
-        ttk.Checkbutton(options, text="Arrêter au démappage (--no-fec)", variable=self.no_fec).grid(row=1, column=2, columnspan=3, sticky="w", pady=(4, 0))
-        self.run_button = ttk.Button(options, text="Démoduler", command=self.start)
-        self.run_button.grid(row=1, column=5, sticky="e", padx=4)
-        self.cancel_button = ttk.Button(options, text="Annuler", command=self.cancel, state=tk.DISABLED)
-        self.cancel_button.grid(row=1, column=6, sticky="e")
-
-        ttk.Label(files, text="Nb symboles à traiter").grid(row=4, column=0, sticky="w", padx=(0, 4), pady=(6, 0))
-        self._max_symbols_validate = self.root.register(self._validate_max_symbols)
-        self.max_symbols_entry = ttk.Entry(
-            files, textvariable=self.max_symbols, width=16,
-            validate="key", validatecommand=(self._max_symbols_validate, "%P"),
-        )
-        self.max_symbols_entry.grid(row=4, column=1, sticky="w", padx=4, pady=(6, 0))
-        ttk.Button(files, text="Recalculer", command=self._refresh_symbol_limit).grid(row=4, column=2, sticky="e", pady=(6, 0))
-        ttk.Label(
-            files, textvariable=self.max_symbols_hint, wraplength=1100,
-        ).grid(row=5, column=0, columnspan=3, sticky="w", pady=(2, 0))
+        actions = ttk.Frame(files)
+        actions.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(6, 0))
+        self.run_button = ttk.Button(actions, text="Démoduler", command=self.start)
+        self.run_button.pack(side="left", padx=4)
+        self.cancel_button = ttk.Button(actions, text="Annuler", command=self.cancel, state=tk.DISABLED)
+        self.cancel_button.pack(side="left", padx=4)
+        ttk.Label(actions, text="Paramètres détaillés : onglet Paramètres").pack(side="right", padx=4)
 
         self.progress = ttk.Progressbar(outer, mode="indeterminate")
         self.progress.pack(fill=tk.X, pady=(8, 2))
+        ttk.Label(outer, textvariable=self.progress_text, wraplength=1450).pack(anchor="w")
         ttk.Label(outer, textvariable=self.status, wraplength=1450).pack(anchor="w")
 
         notebook = ttk.Notebook(outer)
         notebook.pack(fill=tk.BOTH, expand=True, pady=(8, 4))
+        self.notebook = notebook
         view_tab = ttk.Frame(notebook, padding=4)
+        parameters_tab = self._build_parameters_tab(notebook)
+        self.parameters_tab = parameters_tab
         info_tab = ttk.Frame(notebook, padding=4)
         notebook.add(view_tab, text="Vue démodulateur")
+        notebook.add(parameters_tab, text="Paramètres")
         notebook.add(info_tab, text="Informations / journal")
 
         panes = ttk.PanedWindow(view_tab, orient=tk.HORIZONTAL)
@@ -191,6 +182,93 @@ class DemodulatorGUI:
         self.metadata_text.pack(fill=tk.BOTH, expand=True)
         self.log = tk.Text(log_frame, height=12, width=70, wrap=tk.W, state=tk.DISABLED)
         self.log.pack(fill=tk.BOTH, expand=True)
+
+    def _build_parameters_tab(self, notebook: ttk.Notebook) -> ttk.Frame:
+        """Construit les paramètres regroupés selon les étapes du traitement."""
+        tab = ttk.Frame(notebook, padding=4)
+        canvas = tk.Canvas(tab, highlightthickness=0)
+        scrollbar = ttk.Scrollbar(tab, orient=tk.VERTICAL, command=canvas.yview)
+        content = ttk.Frame(canvas)
+        window = canvas.create_window((0, 0), window=content, anchor="nw")
+        content.bind("<Configure>", lambda event: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda event: canvas.itemconfigure(window, width=event.width))
+        canvas.configure(yscrollcommand=scrollbar.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+        canvas.bind(
+            "<MouseWheel>",
+            lambda event: canvas.yview_scroll(-1 if event.delta > 0 else 1, "units"),
+        )
+
+        def section(title: str) -> ttk.LabelFrame:
+            frame = ttk.LabelFrame(content, text=title, padding=6)
+            frame.pack(fill=tk.X, pady=(0, 6))
+            return frame
+
+        step1 = section("Étape 1 — Lecture I/Q")
+        ttk.Label(step1, text="Nb symboles à traiter").grid(row=0, column=0, sticky="w", padx=(0, 6), pady=2)
+        self._max_symbols_validate = self.root.register(self._validate_max_symbols)
+        self.max_symbols_entry = ttk.Entry(
+            step1, textvariable=self.max_symbols, width=16,
+            validate="key", validatecommand=(self._max_symbols_validate, "%P"),
+        )
+        self.max_symbols_entry.grid(row=0, column=1, sticky="w", pady=2)
+        ttk.Button(step1, text="Recalculer", command=self._refresh_symbol_limit).grid(row=0, column=2, sticky="e", pady=2)
+        ttk.Label(step1, textvariable=self.max_symbols_hint, wraplength=850).grid(
+            row=1, column=0, columnspan=3, sticky="w", pady=2,
+        )
+
+        step2 = section("Étape 2 — Estimation spectrale")
+        self._parameter_row(step2, 0, "Rs (sym/s)", self.symbol_rate)
+        self._parameter_row(step2, 1, "Fs (Éch/s)", self.sample_rate)
+        self._parameter_row(step2, 2, "Roll-off", self.rolloff)
+        self._parameter_row(step2, 3, "Centre (Hz)", self.center_offset)
+        self._parameter_row(step2, 4, "Calage (s)", self.timing_offset)
+
+        step3 = section("Étape 3 — Filtrage adapté SRRC")
+        self._parameter_row(step3, 0, "Échantillons/symbole (sps)", self.sps)
+        self._parameter_row(step3, 1, "Demi-longueur du filtre (span)", self.span)
+
+        step4 = section("Étape 4 — Acquisition SOF/PLS/CFO")
+        self._parameter_row(step4, 0, "Pfa SOF", self.pfa)
+        self._parameter_row(step4, 1, "Candidats max", self.max_candidates)
+
+        step5 = section("Étape 5 — Gold et synchronisation")
+        self._parameter_row(step5, 0, "Code Gold (vide = auto)", self.gold_code)
+
+        step6 = section("Étape 6 — Démappage / LLR")
+        self._parameter_row(step6, 0, "Échelle LLR", self.llr_scale)
+        self._parameter_row(step6, 1, "Limitation LLR", self.llr_clip)
+
+        step7 = section("Étape 7 — FEC LDPC/BCH")
+        self._parameter_row(step7, 0, "Itérations LDPC", self.ldpc_iterations)
+        ttk.Label(step7, text="Backend BCH").grid(row=1, column=0, sticky="w", padx=(0, 6), pady=2)
+        ttk.Combobox(
+            step7, textvariable=self.bch_backend, values=("auto", "python", "aff3ct"),
+            state="readonly", width=12,
+        ).grid(row=1, column=1, sticky="ew", pady=2)
+        ttk.Checkbutton(
+            step7, text="Arrêter au démappage (--no-fec)", variable=self.no_fec,
+        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=2)
+
+        step8 = section("Étape 8 — Sorties")
+        ttk.Label(step8, text="Répertoire de sortie").grid(row=0, column=0, sticky="w", padx=(0, 6), pady=2)
+        ttk.Entry(step8, textvariable=self.outdir).grid(row=0, column=1, sticky="ew", pady=2)
+        ttk.Button(step8, text="Parcourir…", command=self._choose_outdir).grid(row=0, column=2, sticky="e", pady=2)
+        ttk.Checkbutton(
+            step8, text="Générer constellation.png (--plot)", variable=self.plot,
+        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=2)
+        ttk.Checkbutton(
+            step8, text="Écrire les dumps bits/flux texte",
+            variable=self.text_outputs,
+        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=2)
+        return tab
+
+    @staticmethod
+    def _parameter_row(parent: ttk.Frame, row: int, label: str, variable, width: int = 18) -> None:
+        ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", padx=(0, 6), pady=2)
+        ttk.Entry(parent, textvariable=variable, width=width).grid(row=row, column=1, sticky="ew", pady=2)
+        parent.columnconfigure(1, weight=1)
 
     @staticmethod
     def _file_row(parent: ttk.Frame, row: int, label: str, variable: tk.StringVar, command) -> None:
@@ -457,11 +535,21 @@ class DemodulatorGUI:
             ("--rolloff", self.rolloff.get()),
             ("--center-offset-hz", self.center_offset.get()),
             ("--timing-offset-s", self.timing_offset.get()),
+            ("--sps", str(self.sps.get())),
+            ("--span", str(self.span.get())),
+            ("--pfa", self.pfa.get()),
+            ("--max-candidates", str(self.max_candidates.get())),
+            ("--llr-scale", self.llr_scale.get()),
+            ("--llr-clip", self.llr_clip.get()),
         ):
             if value.strip():
                 command.extend((option, value.strip()))
         if self.no_fec.get():
             command.append("--no-fec")
+        if self.plot.get():
+            command.append("--plot")
+        if not self.text_outputs.get():
+            command.append("--no-text-outputs")
         return command
 
     def start(self) -> None:
@@ -479,37 +567,90 @@ class DemodulatorGUI:
         self.process = None
         self.run_button.configure(state=tk.DISABLED)
         self.cancel_button.configure(state=tk.NORMAL)
+        self.progress.configure(mode="indeterminate", maximum=100, value=0)
+        self.progress_text.set("Initialisation du traitement…")
         self.progress.start(12)
         self.status.set("Démodulation en cours… 0 s")
         self._append_log(" ".join(command))
         self.worker = threading.Thread(target=self._worker, args=(command,), daemon=True)
         self.worker.start()
 
+    def _read_output(self, stream, name: str, output_parts: dict[str, list[str]], lock: threading.Lock) -> None:
+        """Lit un flux sans bloquer et transmet les événements PROGRESS."""
+        try:
+            for line in stream:
+                if line.startswith("PROGRESS "):
+                    try:
+                        payload = json.loads(line[len("PROGRESS "):])
+                        if isinstance(payload, dict) and all(
+                            key in payload for key in ("step", "total", "label")
+                        ):
+                            self.events.put(("progress", payload))
+                    except (json.JSONDecodeError, TypeError, ValueError):
+                        pass
+                    continue
+                with lock:
+                    output_parts[name].append(line)
+        except Exception as error:
+            with lock:
+                output_parts["stderr"].append(f"\nLecture de {name} : {error}\n")
+        finally:
+            try:
+                stream.close()
+            except Exception:
+                pass
+
     def _worker(self, command: list[str]) -> None:
         process: Optional[subprocess.Popen[str]] = None
+        output_parts: dict[str, list[str]] = {"stdout": [], "stderr": []}
+        lock = threading.Lock()
+        readers: list[threading.Thread] = []
         try:
             process = subprocess.Popen(
                 command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 text=True, encoding="utf-8", errors="replace",
             )
             self.process = process
+            readers = [
+                threading.Thread(
+                    target=self._read_output,
+                    args=(process.stdout, "stdout", output_parts, lock),
+                    daemon=True,
+                ),
+                threading.Thread(
+                    target=self._read_output,
+                    args=(process.stderr, "stderr", output_parts, lock),
+                    daemon=True,
+                ),
+            ]
+            for reader in readers:
+                reader.start()
             if self._cancel_requested and process.poll() is None:
                 process.terminate()
             while True:
                 try:
-                    stdout, stderr = process.communicate(timeout=0.5)
+                    returncode = process.wait(timeout=0.5)
                     break
                 except subprocess.TimeoutExpired:
                     if not self._cancel_requested:
                         continue
                     # Un décodeur natif peut ne pas réagir à SIGTERM.
                     if process.poll() is None:
+                        process.terminate()
+                    try:
+                        returncode = process.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
                         process.kill()
-                    stdout, stderr = process.communicate()
+                        returncode = process.wait()
                     break
+            for reader in readers:
+                reader.join(timeout=2)
+            with lock:
+                stdout = "".join(output_parts["stdout"])
+                stderr = "".join(output_parts["stderr"])
             cancelled = self._cancel_requested
-            self.events.put(("done" if process.returncode == 0 and not cancelled else "error", {
-                "returncode": process.returncode,
+            self.events.put(("done" if returncode == 0 and not cancelled else "error", {
+                "returncode": returncode,
                 "stdout": stdout, "stderr": stderr, "cancelled": cancelled,
             }))
         except Exception as error:  # le thread ne doit pas rester bloqué
@@ -537,12 +678,27 @@ class DemodulatorGUI:
                 pass
         self.status.set("Annulation demandée…")
 
+    def _update_progress(self, payload: dict[str, Any]) -> None:
+        step = max(1, int(payload["step"]))
+        total = max(step, int(payload["total"]))
+        label = str(payload["label"])
+        self.progress.stop()
+        self.progress.configure(
+            mode="determinate", maximum=total, value=min(step, total),
+        )
+        self.progress_text.set(f"Étape {step}/{total} — {label}")
+
     def _poll_events(self) -> None:
         try:
             while True:
                 kind, payload = self.events.get_nowait()
                 if kind == "done":
                     self._finish_success(payload)
+                elif kind == "progress":
+                    self._update_progress(payload)
+                    # Une étape par cycle Tk : même un backend très rapide
+                    # ne fait pas sauter les valeurs intermédiaires à l'écran.
+                    break
                 else:
                     self._finish_error(payload)
         except queue.Empty:
@@ -565,6 +721,8 @@ class DemodulatorGUI:
         self._started_at = None
         self._cancel_requested = False
         self.progress.stop()
+        self.progress.configure(mode="determinate", value=self.progress.cget("maximum"))
+        self.progress_text.set("Terminé")
         self.run_button.configure(state=tk.NORMAL)
         self.cancel_button.configure(state=tk.DISABLED)
         try:
@@ -590,8 +748,10 @@ class DemodulatorGUI:
         self.cancel_button.configure(state=tk.DISABLED)
         if cancelled:
             self.status.set("Annulation terminée.")
+            self.progress_text.set("Annulation terminée.")
         else:
             self.status.set(f"Échec du décodage (code {payload.get('returncode', '?')}).")
+            self.progress_text.set("Échec du traitement — voir le journal.")
 
     def _append_log(self, text: str) -> None:
         if not text:
@@ -619,6 +779,21 @@ class DemodulatorGUI:
         sample_rate = input_info.get("sample_rate_hz")
         if sample_rate is not None:
             self.sample_rate.set(str(sample_rate))
+
+        processing = metadata.get("processing") or {}
+        for variable, key in (
+            (self.sps, "sps"), (self.span, "span"), (self.pfa, "pfa"),
+            (self.max_candidates, "max_candidates"),
+            (self.llr_scale, "llr_scale"), (self.llr_clip, "llr_clip"),
+        ):
+            value = processing.get(key)
+            if value is not None:
+                variable.set(str(value))
+        if "plot" in processing:
+            self.plot.set(bool(processing["plot"]))
+        # Les métadonnées antérieures ne connaissaient pas cette option :
+        # leur comportement par défaut reste l'écriture des dumps texte.
+        self.text_outputs.set(bool(processing.get("text_outputs", True)))
 
         sync = metadata.get("sync") or {}
         gold_code = sync.get("gold_code")
