@@ -140,6 +140,28 @@ class SyntheticSignalTest(unittest.TestCase):
         )
         self.assertLess(abs(result["residual_cfo_hz"]), 50.0)
 
+    def test_dummy_carrier_phase_matches_qpsk(self) -> None:
+        config = replace(BASE_CONFIG, pl=1493, modcod=4, short=True, pilots=True)
+        frame = synthetic._make_dummy_frame(config)
+        geometry = demod.frame_geometry((0, 0, 0))
+        payload = frame[demod.HEADER_LEN:]
+        carrier = payload * np.conj(
+            demod.gold_scrambling(config.pl, geometry.payload_len)
+        )
+        np.testing.assert_allclose(
+            carrier, np.exp(1j * np.pi / 4.0), atol=1.0e-12,
+        )
+
+        item = {"start": 0, "geometry": geometry, "metric": 1.0}
+        result = demod._dummy_only_result(
+            [item], frame, np.arange(frame.size, dtype=np.float64),
+        )
+        points = demod.get_constellation(1).points
+        distances = np.min(
+            np.abs(result["data"][:, None] - points[None, :]), axis=1,
+        )
+        self.assertLess(float(np.max(distances)), 1.0e-9)
+
     def test_configuration_validation(self) -> None:
         for config in (
             replace(BASE_CONFIG, fs=2000),  # Fs/Rs == 2 est interdit

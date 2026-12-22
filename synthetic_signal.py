@@ -262,9 +262,13 @@ def _make_useful_frame(
 
 def _make_dummy_frame(config: SyntheticConfig) -> np.ndarray:
     geometry = frame_geometry((0, 0, 0))
-    # Les DUMMY portent la séquence Gold elle-même : c'est ce que le
-    # démodulateur utilise pour déduire et valider le code PL.
-    payload = gold_scrambling(config.pl, geometry.payload_len)
+    # ETSI EN 302 307-1 §5.5.1 : les SLOTs DUMMY sont des porteuses non
+    # modulées I = Q = 1/√2 (phase π/4), puis le brouillage PL est appliqué.
+    # La porteuse est indispensable pour aligner leur phase sur la QPSK utile.
+    payload = (
+        np.exp(1j * math.pi / 4.0)
+        * gold_scrambling(config.pl, geometry.payload_len)
+    )
     return np.concatenate((_header(0, False, False), payload))
 
 
