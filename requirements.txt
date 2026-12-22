@@ -1,0 +1,18 @@
+# Dépendances Python du démodulateur DVB-S2.
+# Installation dans le virtualenv : .venv/bin/python -m pip install -r requirements.txt
+# AFF3CT n'est pas publié sur PyPI : le compiler depuis une source Git recursive,
+# comme décrit dans la section Installation du README.md.
+
+# Calcul numérique, estimation spectrale et visualisation.
+numpy>=2.0
+scipy>=1.10
+matplotlib>=3.8
+
+# Bindings Python pour le décodeur FEC AFF3CT / StreamPU.
+streampu>=1.2.1
+pybind11>=3.0.4,<3.1
+
+# Outils de compilation d'AFF3CT depuis sa source.
+scikit-build-core>=1.0
+setuptools-scm>=8
+pybind11-stubgen==2.5.5
